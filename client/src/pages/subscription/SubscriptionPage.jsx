@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, Globe, BarChart3, CheckCircle2 } from 'lucide-react';
+import { RefreshCw, Globe, BarChart3, CheckCircle2, CreditCard } from 'lucide-react';
 import toast from 'react-hot-toast';
 import PageHeader from '../../components/common/PageHeader';
 import LoadingSpinner from '../../components/common/LoadingSpinner';
@@ -7,10 +7,13 @@ import ErrorState from '../../components/common/ErrorState';
 import StatusBadge from '../../components/common/StatusBadge';
 import { toneForSubscriptionStatus } from '../../utils/statusTone';
 import Button from '../../components/ui/Button';
+import Alert from '../../components/ui/Alert';
 import { Card, CardContent, CardHeader } from '../../components/ui/Card';
 import UsageBar from '../../components/ui/UsageBar';
 import { websiteService } from '../../services/websiteService';
 import { subscriptionService } from '../../services/subscriptionService';
+import { paymentService, loadRazorpayCheckoutScript } from '../../services/paymentService';
+import { useAuth } from '../../context/useAuth';
 import { formatDate, formatDateShort, formatDateShortUTC, getApiErrorMessage } from '../../utils/format';
 
 function normalizeWebsites(response) {
@@ -24,11 +27,29 @@ function normalizePlans(response) {
   const plans = response?.data?.plans;
   return Array.isArray(plans) ? plans : [];
 }
+function normalizePayments(response) {
+  const payments = response?.data?.payments;
+  return Array.isArray(payments) ? payments : [];
+}
 function formatPlanName(planId, plans) {
   const match = plans.find((p) => p.id === planId);
   if (match?.name) return match.name;
   if (!planId) return 'Unknown';
   return String(planId).charAt(0).toUpperCase() + String(planId).slice(1);
+}
+
+function formatInrFromPaise(amountPaise) {
+  if (!Number.isFinite(amountPaise)) return '—';
+  if (amountPaise === 0) return 'Free';
+  const rupees = amountPaise / 100;
+  return `₹${rupees.toLocaleString('en-IN', { maximumFractionDigits: rupees % 1 === 0 ? 0 : 2 })}`;
+}
+
+function toneForPaymentStatus(status) {
+  if (status === 'paid') return 'green';
+  if (status === 'pending' || status === 'created') return 'amber';
+  if (status === 'failed') return 'red';
+  return 'slate';
 }
 
 function DetailRow({ label, value }) {
@@ -50,12 +71,19 @@ function DetailBlock({ label, value }) {
 }
 
 export default function SubscriptionPage() {
+  const { user, refreshUser } = useAuth();
   const [subscription, setSubscription] = useState(null);
   const [plans, setPlans] = useState([]);
+  const [payments, setPayments] = useState([]);
   const [websiteCount, setWebsiteCount] = useState(null);
+  const [billingCycle, setBillingCycle] = useState('monthly');
+
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState(null);
+
+  const [processingPlan, setProcessingPlan] = useState(null);
+  const [paymentFeedback, setPaymentFeedback] = useState(null); // { tone, title, message }
 
   const loadRequestRef = useRef(0);
   const didInitialLoadRef = useRef(false);
@@ -66,10 +94,11 @@ export default function SubscriptionPage() {
     else setIsLoading(true);
     setError(null);
 
-    const [subResult, plansResult, websitesResult] = await Promise.allSettled([
+    const [subResult, plansResult, websitesResult, paymentsResult] = await Promise.allSettled([
       subscriptionService.getCurrent(),
       subscriptionService.getPlans(),
       websiteService.list(),
+      paymentService.getHistory({ limit: 10 }),
     ]);
 
     if (requestId !== loadRequestRef.current) return;
@@ -96,7 +125,10 @@ export default function SubscriptionPage() {
       nextErrors.push(getApiErrorMessage(websitesResult.reason, 'Unable to load website usage.'));
     }
 
-    // Avoid contradictory success + error toasts: only celebrate a fully clean refresh.
+    if (paymentsResult.status === 'fulfilled') {
+      setPayments(normalizePayments(paymentsResult.value));
+    }
+
     if (nextErrors.length > 0) {
       if (silent || subResult.status === 'fulfilled') toast.error(nextErrors[0]);
     } else if (silent) {
@@ -113,6 +145,120 @@ export default function SubscriptionPage() {
     load();
   }, [load]);
 
+  const handleCheckout = async (plan) => {
+    if (processingPlan || !plan?.id || plan.id === 'free') return;
+    setProcessingPlan(plan.id);
+    setPaymentFeedback(null);
+
+    try {
+      const scriptLoaded = await loadRazorpayCheckoutScript();
+      if (!scriptLoaded || !window.Razorpay) {
+        const msg = 'Unable to load Razorpay Checkout. Check your connection and try again.';
+        setPaymentFeedback({ tone: 'error', title: 'Checkout unavailable', message: msg });
+        toast.error(msg);
+        setProcessingPlan(null);
+        return;
+      }
+
+      const orderResponse = await paymentService.createOrder({
+        plan: plan.id,
+        billingCycle,
+      });
+      const orderData = orderResponse?.data;
+      const publicKey = import.meta.env.VITE_RAZORPAY_KEY_ID || orderData?.keyId;
+
+      if (!orderData?.orderId || !publicKey) {
+        throw new Error('Payment order configuration is incomplete.');
+      }
+
+      const options = {
+        key: publicKey,
+        amount: orderData.amount,
+        currency: orderData.currency,
+        name: 'FlowPilot',
+        description: `${plan.name} plan (${billingCycle}) — Test Mode`,
+        order_id: orderData.orderId,
+        prefill: {
+          name: user?.name || '',
+          email: user?.email || '',
+        },
+        theme: { color: '#16a34a' },
+        handler: async (razorpayResponse) => {
+          try {
+            const verifyRes = await paymentService.verifyPayment({
+              razorpay_order_id: razorpayResponse.razorpay_order_id,
+              razorpay_payment_id: razorpayResponse.razorpay_payment_id,
+              razorpay_signature: razorpayResponse.razorpay_signature,
+            });
+            const msg = verifyRes?.data?.alreadyProcessed
+              ? 'Payment was already verified and applied.'
+              : `${plan.name} (${billingCycle}) subscription activated.`;
+            setPaymentFeedback({ tone: 'success', title: 'Payment verified', message: msg });
+            toast.success(msg);
+            await Promise.allSettled([load({ silent: true }), refreshUser({ silent: true })]);
+          } catch (verifyErr) {
+            const msg = getApiErrorMessage(
+              verifyErr,
+              'Payment verification failed. Your subscription was not changed.'
+            );
+            setPaymentFeedback({ tone: 'error', title: 'Verification failed', message: msg });
+            toast.error(msg);
+            await load({ silent: true });
+          } finally {
+            setProcessingPlan(null);
+          }
+        },
+        modal: {
+          ondismiss: async () => {
+            try {
+              await paymentService.cancelPayment({
+                razorpay_order_id: orderData.orderId,
+                status: 'cancelled',
+                reason: 'Checkout closed by user',
+              });
+            } catch {
+              // Non-fatal; webhook/server state remains authoritative.
+            }
+            setPaymentFeedback({
+              tone: 'warning',
+              title: 'Payment cancelled',
+              message: 'Checkout was closed before payment completed. No charges were confirmed.',
+            });
+            setProcessingPlan(null);
+            load({ silent: true });
+          },
+        },
+      };
+
+      const razorpay = new window.Razorpay(options);
+      razorpay.on('payment.failed', async (failEvent) => {
+        const errInfo = failEvent?.error || {};
+        try {
+          await paymentService.cancelPayment({
+            razorpay_order_id: orderData.orderId,
+            status: 'failed',
+            code: errInfo.code || 'PAYMENT_FAILED',
+            reason: errInfo.description || 'Payment failed',
+          });
+        } catch {
+          // Non-fatal; server webhook remains authoritative.
+        }
+        const msg = errInfo.description || 'Payment failed. Please try another test payment method.';
+        setPaymentFeedback({ tone: 'error', title: 'Payment failed', message: msg });
+        toast.error(msg);
+        setProcessingPlan(null);
+        load({ silent: true });
+      });
+
+      razorpay.open();
+    } catch (err) {
+      const msg = getApiErrorMessage(err, 'Unable to start Razorpay checkout.');
+      setPaymentFeedback({ tone: 'error', title: 'Could not start payment', message: msg });
+      toast.error(msg);
+      setProcessingPlan(null);
+    }
+  };
+
   const currentPlanId = subscription?.effectivePlan || subscription?.plan;
   const currentPlanName = formatPlanName(currentPlanId, plans);
   const statusLabel = subscription?.isActive
@@ -128,7 +274,7 @@ export default function SubscriptionPage() {
     <div className="space-y-6">
       <PageHeader
         title="Subscription"
-        description="Your current plan, limits, and usage."
+        description="Your current plan, limits, usage, and Razorpay Test Mode billing."
         action={
           <Button
             variant="secondary"
@@ -141,6 +287,12 @@ export default function SubscriptionPage() {
           </Button>
         }
       />
+
+      {paymentFeedback ? (
+        <Alert tone={paymentFeedback.tone} title={paymentFeedback.title}>
+          {paymentFeedback.message}
+        </Alert>
+      ) : null}
 
       {error ? (
         <ErrorState title="Could not load subscription" message={error} onRetry={() => load()} retryLabel="Reload" />
@@ -258,7 +410,33 @@ export default function SubscriptionPage() {
           <Card>
             <CardHeader
               title="Available plans"
-              description="Plans and limits from the FlowPilot API. Plan changes are not available in this interface."
+              description="Initial Razorpay Test Mode pricing (INR). Subscriptions activate only after backend signature verification."
+              action={
+                <div
+                  className="inline-flex rounded-md border border-gray-200 bg-gray-50 p-0.5"
+                  role="group"
+                  aria-label="Billing cycle"
+                >
+                  {['monthly', 'yearly'].map((cycle) => {
+                    const active = billingCycle === cycle;
+                    return (
+                      <button
+                        key={cycle}
+                        type="button"
+                        onClick={() => setBillingCycle(cycle)}
+                        disabled={Boolean(processingPlan)}
+                        className={`rounded px-3 py-1 text-xs font-medium capitalize transition-colors ${
+                          active
+                            ? 'bg-white text-gray-900 shadow-xs ring-1 ring-gray-200'
+                            : 'text-gray-600 hover:text-gray-900'
+                        }`}
+                      >
+                        {cycle}
+                      </button>
+                    );
+                  })}
+                </div>
+              }
             />
             <CardContent>
               {plans.length === 0 ? (
@@ -267,48 +445,138 @@ export default function SubscriptionPage() {
                 <div className="grid gap-4 md:grid-cols-3">
                   {plans.map((plan) => {
                     const isCurrent = plan.id === currentPlanId;
+                    const isPaid = plan.id !== 'free';
+                    const amountPaise = plan.pricing?.[billingCycle];
+                    const isBusy = processingPlan === plan.id;
+
                     return (
                       <div
                         key={plan.id}
-                        className={`relative rounded-md border p-5 ${
+                        className={`relative flex flex-col justify-between rounded-md border p-5 ${
                           isCurrent ? 'border-brand-600 bg-brand-50/40' : 'border-gray-200 bg-white'
                         }`}
                       >
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <h3 className="text-base font-semibold text-gray-900">{plan.name}</h3>
-                            <p className="mt-0.5 text-xs capitalize text-gray-500">{plan.id} plan</p>
+                        <div>
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <h3 className="text-base font-semibold text-gray-900">{plan.name}</h3>
+                              <p className="mt-0.5 text-xs capitalize text-gray-500">{plan.id} plan</p>
+                            </div>
+                            {isCurrent ? <StatusBadge tone="green" label="Current" /> : null}
                           </div>
-                          {isCurrent ? <StatusBadge tone="green" label="Current" /> : null}
+
+                          <p className="mt-4 text-2xl font-semibold tracking-tight text-gray-900">
+                            {formatInrFromPaise(amountPaise)}
+                            {isPaid ? (
+                              <span className="ml-1 text-xs font-normal text-gray-500">
+                                / {billingCycle === 'yearly' ? 'year' : 'month'}
+                              </span>
+                            ) : null}
+                          </p>
+
+                          <ul className="mt-5 space-y-2.5 text-sm text-gray-700">
+                            <li className="flex items-start gap-2">
+                              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
+                              <span>
+                                <span className="font-medium text-gray-900">{plan.maxWebsites}</span>{' '}
+                                website{plan.maxWebsites === 1 ? '' : 's'}
+                              </span>
+                            </li>
+                            <li className="flex items-start gap-2">
+                              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
+                              <span>
+                                <span className="font-medium text-gray-900">{plan.monthlyAudits}</span> audits per month
+                              </span>
+                            </li>
+                          </ul>
                         </div>
 
-                        <ul className="mt-5 space-y-2.5 text-sm text-gray-700">
-                          <li className="flex items-start gap-2">
-                            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
-                            <span>
-                              <span className="font-medium text-gray-900">{plan.maxWebsites}</span>{' '}
-                              website{plan.maxWebsites === 1 ? '' : 's'}
-                            </span>
-                          </li>
-                          <li className="flex items-start gap-2">
-                            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
-                            <span>
-                              <span className="font-medium text-gray-900">{plan.monthlyAudits}</span> audits per month
-                            </span>
-                          </li>
-                        </ul>
-
-                        {isCurrent ? (
-                          <p className="mt-5 border-t border-brand-100 pt-4 text-xs font-medium text-brand-800">
-                            This is your current plan.
-                          </p>
-                        ) : null}
+                        <div className="mt-5 border-t border-gray-100 pt-4">
+                          {isPaid ? (
+                            <Button
+                              variant={isCurrent ? 'secondary' : 'primary'}
+                              className="w-full"
+                              icon={CreditCard}
+                              loading={isBusy}
+                              disabled={Boolean(processingPlan)}
+                              onClick={() => handleCheckout(plan)}
+                            >
+                              {isBusy
+                                ? 'Processing...'
+                                : isCurrent
+                                  ? `Extend ${plan.name} (Test Mode)`
+                                  : `Upgrade to ${plan.name} (Test Mode)`}
+                            </Button>
+                          ) : (
+                            <p className="text-xs font-medium text-gray-500">
+                              {isCurrent ? 'This is your current plan.' : 'Included as the default free tier.'}
+                            </p>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
                 </div>
               )}
             </CardContent>
+          </Card>
+
+          <Card className="overflow-hidden">
+            <CardHeader
+              title="Payment history"
+              description="Orders and verified transactions for your account (Razorpay Test Mode)."
+            />
+            {payments.length === 0 ? (
+              <CardContent>
+                <p className="text-sm text-gray-500">No payments recorded yet.</p>
+              </CardContent>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200">
+                  <thead className="bg-gray-50">
+                    <tr>
+                      <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
+                        Plan
+                      </th>
+                      <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
+                        Amount
+                      </th>
+                      <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
+                        Status
+                      </th>
+                      <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
+                        Order / Payment ID
+                      </th>
+                      <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
+                        Date
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 bg-white">
+                    {payments.map((entry) => (
+                      <tr key={entry.id} className="hover:bg-gray-50/70">
+                        <td className="px-5 py-3.5 text-sm font-medium capitalize text-gray-900">
+                          {entry.plan} ({entry.billingCycle})
+                        </td>
+                        <td className="px-5 py-3.5 text-sm tabular-nums text-gray-700">
+                          {formatInrFromPaise(entry.amount)}
+                        </td>
+                        <td className="px-5 py-3.5 whitespace-nowrap">
+                          <StatusBadge value={entry.status} tone={toneForPaymentStatus(entry.status)} />
+                        </td>
+                        <td className="px-5 py-3.5 font-mono text-xs text-gray-500">
+                          <p>{entry.orderId}</p>
+                          {entry.paymentId ? <p className="text-gray-400">{entry.paymentId}</p> : null}
+                        </td>
+                        <td className="px-5 py-3.5 whitespace-nowrap text-xs text-gray-600">
+                          {formatDate(entry.paidAt || entry.createdAt)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </Card>
         </>
       )}

@@ -5,18 +5,18 @@ FlowPilot is a full-stack web application for managing websites and monitoring w
 ## Project status
 
 ### Implemented
-- **Backend API** (`server/`): Express 5 + MongoDB/Mongoose 9 API covering health checks, authentication, password reset, website management, plans, and subscriptions.
-- **Frontend SPA** (`client/`): React 19 + Vite 8 + Tailwind CSS 4 interface with login, registration, forgot/reset password, dashboard, websites management, subscription/usage, and read-only profile pages.
-- **Automated backend tests** (`server/tests/`): 75 `node:test` + Supertest tests covering auth, token rotation/replay protection, password reset, subscriptions/usage limits, website CRUD, SSRF protection, ownership isolation, and concurrency.
-- **Frontend build & lint**: Vite production build (`npm run build`) and Oxlint (`npm run lint`).
+- **Backend API** (`server/`): Express 5 + MongoDB/Mongoose 9 API covering health checks, authentication, password reset, website management, plans, subscriptions, Razorpay Test Mode payments & webhooks, OpenAI AI suggestions, append-only audit logs, Render-compatible cron jobs with MongoDB lease locks, and RBAC-protected Admin APIs.
+- **Frontend SPA** (`client/`): React 19 + Vite 8 + Tailwind CSS 4 interface with login, registration, forgot/reset password, dashboard, websites management (with AI Suggestions modal), subscription/usage & Razorpay Test Mode checkout + payment history, activity logs, read-only profile, and Admin Console (`/admin`, role-gated).
+- **Documentation**: `README.md`, `docs/API.md`, `DECISIONS.md`, and `SECURITY.md`.
+- **Automated backend tests** (`server/tests/`): 100 `node:test` + Supertest tests across 8 suites (`admin`, `aiSuggestion`, `auditLog`, `auth`, `cron`, `payment`, `subscription`, `website`).
+- **Frontend build & lint**: Vite production build (`npm run build`) and Oxlint (`npm run lint`, 0 warnings / 0 errors).
 
-### Not implemented / intentionally restricted
-- **Audit execution engine**: No audit runner or audit HTTP endpoints exist yet. The subscription module already defines and tests monthly audit usage tracking and atomic consumption middleware (`enforceMonthlyAuditLimit`), but no active route consumes it yet.
-- **Payment / billing provider**: No payment integration exists. `POST /api/subscriptions/upgrade` is a **development/test simulation endpoint only**; it is blocked in production (`403 UPGRADE_SIMULATION_DISABLED`) and intentionally not exposed in the frontend UI.
-- **Profile editing**: The profile page is read-only (`GET /api/auth/me`); no update/delete account endpoints exist.
-- **Website verification runner**: `verificationStatus` (`pending`, `verified`, `failed`) is stored and reset to `pending` whenever a website URL is updated, but no verification action endpoint exists yet.
-- **Production email delivery**: Password reset links are logged to the console and pushed to an in-memory `developmentEmailOutbox` in non-production environments. In production, `sendPasswordResetEmail` returns without sending or logging tokens.
-- **Role-based backend middleware / admin UI**: User roles (`user`, `admin`) exist in the database model, JWT payload, and frontend `RoleRoute` helper, but no backend role-authorization middleware or admin routes are currently mounted.
+### Not implemented / pending verification
+- **Automated crawl / website verification runner**: `verificationStatus` (`pending`, `verified`, `failed`) is stored and preserved on unchanged URL edits, and AI suggestions use verified DB metadata only (no live HTML/Lighthouse crawl yet).
+- **Razorpay Live Mode**: Test Mode (`rzp_test_*`) only; live keys are blocked by guardrails until explicitly approved.
+- **Profile editing**: Profile view is read-only (`GET /api/auth/me`).
+- **Production email delivery**: Password reset email delivery uses a dev console/outbox in non-production and is a no-op in production until an SMTP/email provider is integrated.
+- **Live browser QA & real Test Mode checkout**: Automated browser verification is still pending (Chrome remote debugging was unavailable locally).
 - **Frontend automated tests**: No frontend unit/E2E test runner is configured in `client/package.json`.
 
 ## Technology stack

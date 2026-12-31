@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import app from './src/app.js';
 import { connectDB } from './src/config/db.js';
 import { env } from './src/config/env.js';
+import { startCronJobs, stopCronJobs } from './src/services/cronService.js';
 
 const startServer = async () => {
   await connectDB();
@@ -9,6 +10,8 @@ const startServer = async () => {
   const server = app.listen(env.port, () => {
     console.log(`FlowPilot API listening on port ${env.port} (${env.nodeEnv})`);
   });
+
+  startCronJobs();
 
   let isShuttingDown = false;
 
@@ -25,11 +28,13 @@ const startServer = async () => {
     }, 10_000);
 
     server.close(async () => {
-      clearTimeout(forceExitTimer);
       try {
+        await stopCronJobs();
         await mongoose.connection.close();
+        clearTimeout(forceExitTimer);
         process.exit(0);
       } catch (error) {
+        clearTimeout(forceExitTimer);
         console.error(`Error during shutdown: ${error.message}`);
         process.exit(1);
       }

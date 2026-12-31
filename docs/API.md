@@ -521,6 +521,136 @@ Applied to `url` on create and on update when `url` is provided (no HTTP request
   - `404 WEBSITE_NOT_FOUND` — invalid ObjectId, missing website, or non-owner
   - `401` / `403 ACCOUNT_DISABLED`
 
+### `POST /api/websites/:id/suggestions`
+
+- **Auth**: Required (`authenticate`)
+- **Rate limit**: `aiSuggestionsLimiter` — **10 requests per 15 minutes** per authenticated user (`429 RATE_LIMIT_EXCEEDED`)
+- **Path parameter**: `id` (MongoDB ObjectId)
+- **Body** (validated by `generateSuggestionsSchema`, `z.strictObject` — no free-text prompt field allowed):
+  - `focus` (optional, default `"all"`): `"all" | "seo" | "performance" | "security" | "accessibility" | "content"`
+- **Behavior**:
+  - Verifies website ownership (`404 WEBSITE_NOT_FOUND` otherwise).
+  - Returns `503 AI_NOT_CONFIGURED` if `OPENAI_API_KEY` is unset (without consuming quota).
+  - Checks monthly audit quota, calls OpenAI Chat Completions with verified website metadata only (no user PII), strictly validates JSON output with Zod, atomically consumes 1 monthly audit quota **only after OpenAI succeeds**, persists `AiSuggestion` history, and writes an `ai.suggestion_generated` audit log.
+- **Success (`201`)**:
+  ```json
+  {
+    "success": true,
+    "message": "AI suggestions generated successfully",
+    "data": {
+      "suggestion": {
+        "id": "...",
+        "website": "...",
+        "model": "gpt-4o-mini",
+        "focus": "all",
+        "verifiedFacts": ["Protocol: HTTPS (verified from registered URL)"],
+        "summary": "...",
+        "suggestions": [
+          {
+            "category": "security",
+            "title": "...",
+            "recommendation": "...",
+            "priority": "high",
+            "basis": "verified_metadata",
+            "verificationNote": "..."
+          }
+        ],
+        "usage": { "promptTokens": 180, "completionTokens": 320, "totalTokens": 500 },
+        "createdAt": "2026-12-31T17:00:00.000Z"
+      },
+      "usage": {
+        "auditsUsed": 1,
+        "monthlyAuditLimit": 5,
+        "remainingAudits": 4
+      }
+    }
+  }
+  ```
+- **Errors**:
+  - `400 VALIDATION_ERROR` — invalid `focus` or extra fields (e.g. `prompt`)
+  - `403 AUDIT_LIMIT_EXCEEDED` — monthly audit quota reached
+  - `404 WEBSITE_NOT_FOUND` — invalid ID, missing, or non-owned website
+  - `429 RATE_LIMIT_EXCEEDED` / `429 AI_RATE_LIMITED`
+  - `502 AI_PROVIDER_ERROR` / `AI_PROVIDER_AUTH_ERROR` / `AI_INVALID_RESPONSE`
+  - `503 AI_NOT_CONFIGURED`
+  - `504 AI_TIMEOUT`
+
+### `GET /api/websites/:id/suggestions`
+
+- **Auth**: Required (`authenticate`)
+- **Path parameter**: `id` (MongoDB ObjectId)
+- **Query parameters**: `page` (`1..1000`, default `1`), `limit` (`1..50`, default `10`)
+- **Success (`200`)**:
+  ```json
+  {
+    "success": true,
+    "message": "AI suggestions retrieved successfully",
+    "data": {
+      "configured": true,
+      "history": [ { "...suggestionObject" } ],
+      "pagination": { "page": 1, "limit": 10, "total": 1, "totalPages": 1 }
+    }
+  }
+  ```
+- **Errors**: `400 VALIDATION_ERROR`, `404 WEBSITE_NOT_FOUND`, `401` / `403 ACCOUNT_DISABLED`
+
+---
+
+## Admin (`/api/admin` — Role `admin` Only)
+
+All `/api/admin` endpoints require `authenticate` **and** `authorize('admin')`. Unauthenticated requests return `401`; non-admin users receive `403 FORBIDDEN`.
+
+- `GET /api/admin/overview` — Aggregate counts for users, websites, subscriptions (active, expired, cancelled, Pro, Business), and payments (counts + verified INR `revenuePaise`).
+- `GET /api/admin/users` — Paginated users (`page`, `limit`, `search`, `role`, `isActive`, `plan`); excludes passwords/reset tokens.
+- `GET /api/admin/users/:id` — Safe user detail with subscription summary, website count, and payment count.
+- `PATCH /api/admin/users/:id/status` — Body `z.strictObject({ isActive: boolean })`. Prevents self-disable (`400 CANNOT_DISABLE_SELF`), revokes refresh tokens when deactivating, and records `admin.user_activated` / `admin.user_deactivated`.
+- `GET /api/admin/websites` — Paginated websites with owner summary (`page`, `limit`, `search`, `status`, `verificationStatus`).
+- `GET /api/admin/subscriptions` — Paginated subscriptions with user summary (`page`, `limit`, `plan`, `status`, `billingCycle`).
+- `GET /api/admin/payments` — Read-only paginated payment records (`page`, `limit`, `status`, `plan`, `billingCycle`); excludes secrets and receipts.
+- `GET /api/admin/audit-logs` — System-wide paginated audit logs (`page`, `limit`, `action`, `resourceType`, `status`, `actor`).
+- `GET /api/admin/cron-status` — Scheduler state and `JobLock` execution metadata (never exposes `lockToken`).
+
+---
+
+## Payments (`/api/payments` — Razorpay Test Mode)
+
+Plan pricing (INR paise, configurable in `server/src/config/plans.js`):
+- `free`: `0`
+- `pro`: `49900` (₹499/mo), `499000` (₹4,990/yr)
+- `business`: `149900` (₹1,499/mo), `1499000` (₹14,990/yr)
+
+### `POST /api/payments/create-order`
+
+- **Auth**: Required (`authenticate`)
+- **Body** (`z.strictObject`): `plan` (`"pro" | "business"`), `billingCycle` (`"monthly" | "yearly"`, default `"monthly"`)
+- **Behavior**: Computes amount strictly server-side, enforces Razorpay Test Mode (`rzp_test_*`), creates a Razorpay order, stores non-sensitive `Payment` metadata, logs `payment.order_created`, and returns `{ keyId, orderId, amount, currency, plan, billingCycle, receipt, payment }`.
+- **Errors**: `400 VALIDATION_ERROR`, `502 PAYMENT_GATEWAY_ERROR`, `503 PAYMENT_NOT_CONFIGURED` / `PAYMENT_TEST_MODE_ONLY`, `504 PAYMENT_GATEWAY_TIMEOUT`.
+
+### `POST /api/payments/verify`
+
+- **Auth**: Required (`authenticate`)
+- **Body** (`z.strictObject`): `razorpay_order_id`, `razorpay_payment_id`, `razorpay_signature`
+- **Behavior**: Ownership-checks the order, verifies HMAC-SHA256(`orderId|paymentId`, `RAZORPAY_KEY_SECRET`) via `crypto.timingSafeEqual`, atomically activates/extends the subscription once, and writes `payment.verified` + `subscription.upgraded` audit events. Safe/idempotent on repeat calls (`alreadyProcessed: true`).
+- **Errors**: `400 INVALID_PAYMENT_SIGNATURE`, `404 PAYMENT_NOT_FOUND`, `409 PAYMENT_ALREADY_USED`, `503 PAYMENT_NOT_CONFIGURED`.
+
+### `POST /api/payments/cancel`
+
+- **Auth**: Required (`authenticate`)
+- **Body** (`z.strictObject`): `razorpay_order_id`, `status` (`"cancelled" | "failed"`, default `"cancelled"`), optional `reason`, `code`
+- **Behavior**: Transitions `created`/`pending` orders owned by the caller to `cancelled`/`failed`. Never downgrades a `paid` order and never activates a subscription.
+
+### `GET /api/payments/history`
+
+- **Auth**: Required (`authenticate`)
+- **Query**: `page` (`1..1000`, default `1`), `limit` (`1..50`, default `10`)
+- **Success (`200`)**: `{ payments, pagination }`.
+
+### `POST /api/payments/webhook`
+
+- **Auth**: None — verifies `x-razorpay-signature` against the **raw JSON body** (`express.raw`) using HMAC-SHA256 (`RAZORPAY_WEBHOOK_SECRET`) and `crypto.timingSafeEqual`.
+- **Idempotency**: Deduplicates events by `x-razorpay-event-id` (or SHA-256 of raw body) in `WebhookEvent` and ensures single subscription activation with atomic `Payment.subscriptionActivatedAt` claim.
+- **Handled events**: `payment.captured`, `order.paid`, `payment.failed`, `payment.authorized` (all others recorded as `ignored`).
+
 ---
 
 ## Audit Logs (`/api/audit-logs`)

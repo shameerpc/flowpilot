@@ -281,6 +281,54 @@ export const upgradeSubscriptionPlan = async (
   return toPublicSubscription(access, now);
 };
 
+// Activates or extends a paid subscription ONLY after backend-verified payment.
+// Must never be called directly from unverified client callbacks.
+export const activateSubscriptionFromPayment = async (
+  userId,
+  { plan, billingCycle = 'monthly', paymentProvider = 'razorpay', paymentReference, now = new Date() } = {}
+) => {
+  if (!isValidPlanId(plan) || plan === DEFAULT_PLAN_ID) {
+    throw new ApiError(400, 'Paid plan must be one of: pro, business', 'INVALID_PLAN');
+  }
+
+  if (!BILLING_CYCLES.includes(billingCycle)) {
+    throw new ApiError(400, 'Billing cycle must be monthly or yearly', 'INVALID_BILLING_CYCLE');
+  }
+
+  const existing = await ensureSubscription(userId, now);
+  const { start, end } = getUsagePeriod(now);
+
+  // Preserve current-month audit usage on mid-month upgrades/renewals.
+  await resetUsageWindowIfStale(existing, start, end);
+
+  const hasActiveSamePlan =
+    existing.status === 'active' &&
+    existing.plan === plan &&
+    existing.endDate &&
+    new Date(existing.endDate).getTime() > now.getTime();
+
+  const baseDate = hasActiveSamePlan ? new Date(existing.endDate) : now;
+  const nextEndDate = addBillingCycle(baseDate, billingCycle);
+
+  await Subscription.updateOne(
+    { user: userId },
+    {
+      $set: {
+        plan,
+        status: 'active',
+        startDate: hasActiveSamePlan ? existing.startDate : now,
+        endDate: nextEndDate,
+        billingCycle,
+        paymentProvider,
+        paymentReference: paymentReference || null,
+      },
+    }
+  );
+
+  const access = await resolveEffectiveAccess(userId, { now });
+  return toPublicSubscription(access, now);
+};
+
 const assertPositiveAmount = (amount, label) => {
   if (!Number.isInteger(amount) || amount < 1) {
     throw new ApiError(

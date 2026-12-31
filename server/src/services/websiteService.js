@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import Website from '../models/Website.js';
 import Subscription from '../models/Subscription.js';
+import AiSuggestion from '../models/AiSuggestion.js';
 import { checkWebsiteLimit, resolveEffectiveAccess } from './subscriptionService.js';
 import { normalizeAndValidateWebsiteUrl } from '../utils/urlSafety.js';
 import { ApiError } from '../utils/ApiError.js';
@@ -257,6 +258,9 @@ export const deleteWebsiteForUser = async (userId, websiteId) => {
   if (!deleted) {
     throw new ApiError(404, 'Website not found', 'WEBSITE_NOT_FOUND');
   }
+
+  // Clean up associated AI suggestion history so orphaned records do not accumulate.
+  await AiSuggestion.deleteMany({ website: deleted._id, user: userId });
 
   return toPublicWebsite(deleted);
 };

@@ -141,9 +141,30 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
 
       assert.equal(res.body.success, true);
       assert.deepEqual(res.body.data.plans, [
-        { id: 'free', name: 'Free', maxWebsites: 1, monthlyAudits: 5 },
-        { id: 'pro', name: 'Pro', maxWebsites: 10, monthlyAudits: 100 },
-        { id: 'business', name: 'Business', maxWebsites: 50, monthlyAudits: 500 },
+        {
+          id: 'free',
+          name: 'Free',
+          maxWebsites: 1,
+          monthlyAudits: 5,
+          currency: 'INR',
+          pricing: { monthly: 0, yearly: 0 },
+        },
+        {
+          id: 'pro',
+          name: 'Pro',
+          maxWebsites: 10,
+          monthlyAudits: 100,
+          currency: 'INR',
+          pricing: { monthly: 49900, yearly: 499000 },
+        },
+        {
+          id: 'business',
+          name: 'Business',
+          maxWebsites: 50,
+          monthlyAudits: 500,
+          currency: 'INR',
+          pricing: { monthly: 149900, yearly: 1499000 },
+        },
       ]);
 
       // API responses are sourced from the single centralized config.

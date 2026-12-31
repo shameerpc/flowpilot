@@ -6,12 +6,18 @@ import {
   updateWebsite,
   deleteWebsite,
 } from '../controllers/websiteController.js';
+import {
+  generateSuggestions,
+  listSuggestions,
+} from '../controllers/aiSuggestionController.js';
 import { authenticate } from '../middleware/authMiddleware.js';
+import { aiSuggestionsLimiter } from '../middleware/rateLimitMiddleware.js';
 import { validate } from '../middleware/validateMiddleware.js';
 import {
   createWebsiteSchema,
   updateWebsiteSchema,
 } from '../validators/websiteValidator.js';
+import { generateSuggestionsSchema } from '../validators/aiSuggestionValidator.js';
 
 const router = Router();
 
@@ -25,5 +31,13 @@ router.get('/', listWebsites);
 router.get('/:id', getWebsite);
 router.patch('/:id', validate(updateWebsiteSchema), updateWebsite);
 router.delete('/:id', deleteWebsite);
+
+router.post(
+  '/:id/suggestions',
+  aiSuggestionsLimiter,
+  validate(generateSuggestionsSchema),
+  generateSuggestions
+);
+router.get('/:id/suggestions', listSuggestions);
 
 export default router;

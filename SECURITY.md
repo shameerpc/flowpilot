@@ -57,13 +57,15 @@ If you discover a security issue in FlowPilot, **do not open a public issue** co
 
 ## Known Security Gaps & Planned Hardening
 
-These items are documented transparently and tracked for upcoming implementation phases:
+These items are documented transparently for ongoing hardening before full commercial launch:
 
-1. **Broader rate limiting & proxy awareness**: Only `/api/auth/forgot-password` is currently rate-limited (in-memory store). Rate limits for `/login`, `/register`, `/refresh`, `/reset-password/:token`, AI suggestion routes, and `app.set('trust proxy', 1)` for Render deployments are planned.
-2. **Explicit JWT algorithm pinning on access verification**: `authMiddleware.js` verifies access JWTs without explicitly passing `{ algorithms: ['HS256'] }` (refresh verification already pins `HS256`).
-3. **Cross-origin CSRF defense**: Production cookies use `sameSite: 'none'` for Vercel → Render cross-origin requests. Evaluate strict `Origin`/`Referer` validation on state-changing cookie-authenticated endpoints.
-4. **Role-based backend authorization middleware**: Required before adding Admin Dashboard endpoints (planned Phase 5).
-5. **Production email delivery**: `emailService.js` has no SMTP/transactional email integration yet; password resets are silently no-ops in production.
-6. **SSRF TOCTOU protection for future outbound fetchers**: Any future crawler, verification runner, or AI page-fetcher must pin/verify resolved IPs at socket connection time and reject redirects to non-public addresses.
-7. **Payment webhook security (planned Razorpay phase)**: Verify HMAC-SHA256 signatures using `crypto.timingSafeEqual` against raw request bodies, and enforce idempotency on webhook event/payment IDs.
-8. **AI prompt & key safety (planned OpenAI phase)**: Keep OpenAI keys strictly server-side, apply per-user rate/quota limits, sanitize website metadata included in prompts, and never pass secrets to external APIs.
+1. **Broader rate limiting**: `/api/auth/forgot-password` (`10` req / `15` min per IP) and `/api/websites/:id/suggestions` (`10` req / `15` min per user) are rate-limited with an in-memory store. Add limits for `/login`, `/register`, `/refresh`, and `/reset-password/:token`, and consider a shared Redis store if running multiple Render instances. (`trust proxy: 1` is already enabled in `server/src/app.js`.)
+2. **Cross-origin CSRF defense**: Production cookies use `sameSite: 'none'` for Vercel → Render cross-origin requests. Evaluate strict `Origin`/`Referer` validation on state-changing cookie-authenticated endpoints.
+3. **Production email delivery**: `emailService.js` has no SMTP/transactional email integration yet; password resets are silently no-ops in production.
+4. **SSRF TOCTOU protection for future outbound fetchers**: Any future crawler, verification runner, or live page-fetcher must pin/verify resolved IPs at socket connection time and reject redirects to non-public addresses.
+5. **Razorpay Live Mode transition**: Order creation intentionally rejects non-`rzp_test_*` keys (`503 PAYMENT_TEST_MODE_ONLY`). Moving to Live Mode requires explicit approval, live key rotation, live webhook testing, and finalized public pricing.
+6. **Already hardened (implemented)**:
+   - Explicit `{ algorithms: ['HS256'] }` pinning on both access and refresh JWT verification.
+   - Strict backend RBAC middleware (`authorize('admin')`) guarding all `/api/admin/*` endpoints.
+   - Razorpay payment and raw-body webhook HMAC-SHA256 verification using `crypto.timingSafeEqual` with unique webhook event idempotency and atomic single-activation claims.
+   - OpenAI API keys kept strictly server-side with zero user PII sent in prompts and strict Zod validation on structured AI responses.

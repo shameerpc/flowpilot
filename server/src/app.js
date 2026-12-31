@@ -8,7 +8,9 @@ import authRoutes from './routes/authRoutes.js';
 import auditLogRoutes from './routes/auditLogRoutes.js';
 import planRoutes from './routes/planRoutes.js';
 import subscriptionRoutes from './routes/subscriptionRoutes.js';
+import paymentRoutes from './routes/paymentRoutes.js';
 import websiteRoutes from './routes/websiteRoutes.js';
+import adminRoutes from './routes/adminRoutes.js';
 import { notFoundHandler, errorHandler } from './middleware/errorMiddleware.js';
 
 const app = express();
@@ -32,6 +34,11 @@ app.use(
     credentials: true,
   })
 );
+// Razorpay webhooks require the exact raw request bytes for HMAC-SHA256 verification.
+app.use(
+  '/api/payments/webhook',
+  express.raw({ type: 'application/json', limit: '100kb' })
+);
 app.use(express.json({ limit: '10kb' }));
 app.use(cookieParser());
 
@@ -51,7 +58,9 @@ app.use('/api/auth', authRoutes);
 app.use('/api/audit-logs', auditLogRoutes);
 app.use('/api/plans', planRoutes);
 app.use('/api/subscriptions', subscriptionRoutes);
+app.use('/api/payments', paymentRoutes);
 app.use('/api/websites', websiteRoutes);
+app.use('/api/admin', adminRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

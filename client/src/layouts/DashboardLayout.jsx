@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Globe, CreditCard, ScrollText, UserCircle, LogOut, Menu, X } from 'lucide-react';
+import { LayoutDashboard, Globe, CreditCard, ScrollText, Shield, UserCircle, LogOut, Menu, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { useAuth } from '../context/useAuth';
@@ -67,6 +67,35 @@ function SidebarContent({ onNavigate, onLogout, isLoggingOut, user, onCloseMobil
             )}
           </NavLink>
         ))}
+
+        {user?.role === 'admin' ? (
+          <>
+            <p className="px-2 pb-2 pt-5 text-[10px] font-semibold uppercase tracking-[0.08em] text-gray-500">
+              Administration
+            </p>
+            <NavLink
+              to="/admin"
+              onClick={onNavigate}
+              className={({ isActive }) =>
+                `group flex items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60 ${
+                  isActive
+                    ? 'bg-white/10 text-white'
+                    : 'text-gray-400 hover:bg-white/[0.06] hover:text-gray-100'
+                }`
+              }
+            >
+              {({ isActive }) => (
+                <>
+                  <Shield
+                    className={`h-4 w-4 shrink-0 ${isActive ? 'text-brand-500' : 'text-gray-500 group-hover:text-gray-300'}`}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">Admin Console</span>
+                </>
+              )}
+            </NavLink>
+          </>
+        ) : null}
       </nav>
 
       <div className="border-t border-white/10 p-3">

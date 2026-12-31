@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Globe, RefreshCw, Search, Pencil, Trash2, ExternalLink } from 'lucide-react';
+import { Plus, Globe, RefreshCw, Search, Pencil, Trash2, ExternalLink, Sparkles } from 'lucide-react';
 import toast from 'react-hot-toast';
 import PageHeader from '../../components/common/PageHeader';
 import LoadingSpinner from '../../components/common/LoadingSpinner';
 import ErrorState from '../../components/common/ErrorState';
 import ConfirmDialog from '../../components/common/ConfirmDialog';
 import WebsiteFormModal from '../../components/websites/WebsiteFormModal';
+import AiSuggestionsModal from '../../components/websites/AiSuggestionsModal';
 import StatusBadge from '../../components/common/StatusBadge';
 import { toneForVerificationStatus, toneForWebsiteStatus } from '../../utils/statusTone';
 import Button from '../../components/ui/Button';
@@ -103,6 +104,7 @@ export default function WebsitesPage() {
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [aiTarget, setAiTarget] = useState(null);
 
   const loadRequestRef = useRef(0);
   const didInitialLoadRef = useRef(false);
@@ -437,6 +439,15 @@ export default function WebsitesPage() {
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() => setAiTarget(site)}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-brand-700 transition-colors hover:border-brand-200 hover:bg-brand-50 hover:text-brand-800"
+                          aria-label={`AI suggestions for ${site.name}`}
+                        >
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          AI
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => openEdit(site)}
                           className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50 hover:text-gray-900"
                           aria-label={`Edit ${site.name}`}
@@ -481,6 +492,12 @@ export default function WebsitesPage() {
         serverFieldErrors={formServerErrors}
         onClose={closeForm}
         onSubmit={handleSubmit}
+      />
+
+      <AiSuggestionsModal
+        isOpen={Boolean(aiTarget)}
+        website={aiTarget}
+        onClose={() => setAiTarget(null)}
       />
 
       <ConfirmDialog

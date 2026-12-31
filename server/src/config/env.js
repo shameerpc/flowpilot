@@ -89,6 +89,21 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 
 // 5. Environment configuration
 const nodeEnv = process.env.NODE_ENV || 'development';
+const enableCronJobs =
+  nodeEnv !== 'test' &&
+  process.env.ENABLE_CRON_JOBS?.trim().toLowerCase() === 'true';
+
+const openaiApiKey = process.env.OPENAI_API_KEY?.trim() || null;
+const openaiModel = process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
+const rawOpenaiTimeout = Number(process.env.OPENAI_TIMEOUT_MS || 25_000);
+const openaiTimeoutMs =
+  Number.isInteger(rawOpenaiTimeout) && rawOpenaiTimeout >= 1_000 && rawOpenaiTimeout <= 60_000
+    ? rawOpenaiTimeout
+    : 25_000;
+
+const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || null;
+const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || null;
+const razorpayWebhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || null;
 
 // 6. Allowed client/CORS origins from CLIENT_URL (single origin or comma-separated list).
 // The first origin is also used to build password reset links (`env.clientUrl`).
@@ -175,6 +190,17 @@ export const env = Object.freeze({
 
   clientUrl: corsOrigins[0],
   corsOrigins,
+
+  enableCronJobs,
+  cronTimezone: 'UTC',
+
+  openaiApiKey,
+  openaiModel,
+  openaiTimeoutMs,
+
+  razorpayKeyId,
+  razorpayKeySecret,
+  razorpayWebhookSecret,
 
   nodeEnv,
   isProduction: nodeEnv === 'production',

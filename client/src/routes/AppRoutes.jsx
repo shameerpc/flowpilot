@@ -1,5 +1,6 @@
 import { Link, Navigate, Route, Routes } from 'react-router-dom';
 import DashboardLayout from '../layouts/DashboardLayout';
+import RoleRoute from './RoleRoute';
 import ProtectedRoute from './ProtectedRoute';
 import PublicOnlyRoute from './PublicOnlyRoute';
 import LoginPage from '../pages/auth/LoginPage';
@@ -11,6 +12,7 @@ import WebsitesPage from '../pages/websites/WebsitesPage';
 import SubscriptionPage from '../pages/subscription/SubscriptionPage';
 import ProfilePage from '../pages/profile/ProfilePage';
 import AuditLogsPage from '../pages/audit-logs/AuditLogsPage';
+import AdminDashboardPage from '../pages/admin/AdminDashboardPage';
 import ErrorState from '../components/common/ErrorState';
 import Logo from '../components/ui/Logo';
 
@@ -88,7 +90,9 @@ export default function AppRoutes() {
           <Route path="/subscription" element={<SubscriptionPage />} />
           <Route path="/audit-logs" element={<AuditLogsPage />} />
           <Route path="/profile" element={<ProfilePage />} />
-          {/* Role-protected routes can be added here using <RoleRoute allowedRoles={['admin']} /> */}
+          <Route element={<RoleRoute allowedRoles={['admin']} />}>
+            <Route path="/admin" element={<AdminDashboardPage />} />
+          </Route>
         </Route>
       </Route>
 
