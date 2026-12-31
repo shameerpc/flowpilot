@@ -523,6 +523,59 @@ Applied to `url` on create and on update when `url` is provided (no HTTP request
 
 ---
 
+## Audit Logs (`/api/audit-logs`)
+
+### `GET /api/audit-logs`
+
+- **Auth**: Required (`authenticate`)
+- **Behavior**: Returns append-only activity logs strictly scoped to the authenticated user (`{ actor: req.user._id }`), sorted newest first. Sensitive keys (`password`, `token`, `secret`, `cookie`, `authorization`, `signature`, `apiKey`, `card`, `cvv`) are stripped from `metadata` before storage.
+- **Query parameters** (validated by `listAuditLogsQuerySchema`):
+  - `page` (integer, optional, default `1`, min `1`, max `10000`)
+  - `limit` (integer, optional, default `20`, min `1`, max `100`)
+  - `action` (string, optional, max 100 chars; case-insensitive substring match)
+  - `resourceType` (enum, optional): `"user"`, `"website"`, `"subscription"`, `"payment"`, `"audit_log"`, `"ai_suggestion"`, `"system"`
+  - `status` (enum, optional): `"success"`, `"failure"`
+- **Success (`200`)**:
+  ```json
+  {
+    "success": true,
+    "message": "Audit logs retrieved successfully",
+    "data": {
+      "logs": [
+        {
+          "id": "665f1a2b3c4d5e6f7a8b9c10",
+          "actor": "665f1a2b3c4d5e6f7a8b9c0d",
+          "actorEmail": "ada@example.com",
+          "actorRole": "user",
+          "action": "website.created",
+          "resourceType": "website",
+          "resourceId": "665f1a2b3c4d5e6f7a8b9c0f",
+          "status": "success",
+          "metadata": {
+            "name": "Example Site",
+            "url": "https://example.com",
+            "status": "active"
+          },
+          "ipAddress": "127.0.0.1",
+          "userAgent": "Mozilla/5.0 ...",
+          "createdAt": "2026-12-31T16:30:00.000Z"
+        }
+      ],
+      "pagination": {
+        "page": 1,
+        "limit": 20,
+        "total": 1,
+        "totalPages": 1
+      }
+    }
+  }
+  ```
+- **Errors**:
+  - `400 VALIDATION_ERROR` — invalid query parameters
+  - `401` / `403 ACCOUNT_DISABLED` — auth middleware errors
+
+---
+
 ## Implemented middleware not currently mounted on active routes
 
 - `enforceWebsiteLimit` and `enforceMonthlyAuditLimit` in `server/src/middleware/subscriptionMiddleware.js` (along with `checkMonthlyAuditLimit` and `consumeMonthlyAudits` in `server/src/services/subscriptionService.js`) exist and are covered by unit/integration tests in `server/tests/subscription.test.js`, but there are currently no audit-execution HTTP routes mounted in `server/src/app.js`.

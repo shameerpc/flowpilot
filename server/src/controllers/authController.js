@@ -7,6 +7,7 @@ import {
   requestPasswordReset,
   resetPassword as resetPasswordForUser,
 } from '../services/authService.js';
+import { extractRequestContext, recordAuditLog } from '../services/auditLogService.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { env } from '../config/env.js';
 
@@ -42,6 +43,18 @@ const clearAuthCookies = (res) => {
 
 export const register = asyncHandler(async (req, res) => {
   const user = await registerUser(req.body);
+  const ctx = extractRequestContext(req);
+
+  await recordAuditLog({
+    actor: user.id,
+    actorEmail: user.email,
+    actorRole: user.role,
+    action: 'auth.register',
+    resourceType: 'user',
+    resourceId: user.id,
+    metadata: { name: user.name },
+    ...ctx,
+  });
 
   res.status(201).json({
     success: true,
@@ -51,15 +64,41 @@ export const register = asyncHandler(async (req, res) => {
 });
 
 export const login = asyncHandler(async (req, res) => {
-  const { user, accessToken, refreshToken } = await loginUser(req.body);
+  const ctx = extractRequestContext(req);
 
-  setAuthCookies(res, accessToken, refreshToken);
+  try {
+    const { user, accessToken, refreshToken } = await loginUser(req.body);
 
-  res.status(200).json({
-    success: true,
-    message: 'Login successful',
-    data: { user },
-  });
+    setAuthCookies(res, accessToken, refreshToken);
+
+    await recordAuditLog({
+      actor: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'auth.login.success',
+      resourceType: 'user',
+      resourceId: user.id,
+      ...ctx,
+    });
+
+    res.status(200).json({
+      success: true,
+      message: 'Login successful',
+      data: { user },
+    });
+  } catch (error) {
+    await recordAuditLog({
+      actor: null,
+      actorEmail: req.body?.email || null,
+      actorRole: null,
+      action: 'auth.login.failed',
+      resourceType: 'user',
+      status: 'failure',
+      metadata: { reason: error.code || 'LOGIN_FAILED' },
+      ...ctx,
+    });
+    throw error;
+  }
 });
 
 export const refresh = asyncHandler(async (req, res) => {
@@ -81,9 +120,19 @@ export const refresh = asyncHandler(async (req, res) => {
 });
 
 export const logout = asyncHandler(async (req, res) => {
-  await logoutUser(req.cookies?.refreshToken);
+  const userId = await logoutUser(req.cookies?.refreshToken);
 
   clearAuthCookies(res);
+
+  if (userId) {
+    await recordAuditLog({
+      actor: userId,
+      action: 'auth.logout',
+      resourceType: 'user',
+      resourceId: userId,
+      ...extractRequestContext(req),
+    });
+  }
 
   res.status(200).json({
     success: true,
@@ -101,7 +150,19 @@ export const getMe = asyncHandler(async (req, res) => {
 });
 
 export const forgotPassword = asyncHandler(async (req, res) => {
-  await requestPasswordReset(req.body.email);
+  const targetUser = await requestPasswordReset(req.body.email);
+
+  if (targetUser) {
+    await recordAuditLog({
+      actor: targetUser.id,
+      actorEmail: targetUser.email,
+      actorRole: targetUser.role,
+      action: 'auth.password_reset.requested',
+      resourceType: 'user',
+      resourceId: targetUser.id,
+      ...extractRequestContext(req),
+    });
+  }
 
   res.status(200).json({
     success: true,
@@ -111,9 +172,19 @@ export const forgotPassword = asyncHandler(async (req, res) => {
 });
 
 export const resetPassword = asyncHandler(async (req, res) => {
-  await resetPasswordForUser(req.params.token, req.body.password);
+  const user = await resetPasswordForUser(req.params.token, req.body.password);
 
   clearAuthCookies(res);
+
+  await recordAuditLog({
+    actor: user.id,
+    actorEmail: user.email,
+    actorRole: user.role,
+    action: 'auth.password_reset.completed',
+    resourceType: 'user',
+    resourceId: user.id,
+    ...extractRequestContext(req),
+  });
 
   res.status(200).json({
     success: true,

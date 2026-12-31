@@ -257,4 +257,6 @@ export const deleteWebsiteForUser = async (userId, websiteId) => {
   if (!deleted) {
     throw new ApiError(404, 'Website not found', 'WEBSITE_NOT_FOUND');
   }
+
+  return toPublicWebsite(deleted);
 };

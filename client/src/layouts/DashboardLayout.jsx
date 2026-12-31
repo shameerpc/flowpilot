@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Globe, CreditCard, UserCircle, LogOut, Menu, X } from 'lucide-react';
+import { LayoutDashboard, Globe, CreditCard, ScrollText, UserCircle, LogOut, Menu, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { useAuth } from '../context/useAuth';
@@ -9,6 +9,7 @@ const navItems = [
   { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/websites', label: 'Websites', icon: Globe },
   { to: '/subscription', label: 'Subscription', icon: CreditCard },
+  { to: '/audit-logs', label: 'Activity Logs', icon: ScrollText },
   { to: '/profile', label: 'Profile', icon: UserCircle },
 ];
 

@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import User from '../models/User.js';
 import RefreshToken from '../models/RefreshToken.js';
 import { sendPasswordResetEmail } from './emailService.js';
+import { recordAuditLog } from './auditLogService.js';
 import { ApiError } from '../utils/ApiError.js';
 import { env } from '../config/env.js';
 
@@ -172,6 +173,14 @@ export const refreshUser = async (refreshToken) => {
   if (storedToken.isRevoked) {
     if (!(await isConcurrentRotationOverlap(storedToken, requestStartedAtMs))) {
       await revokeTokenFamily(storedToken.user);
+      await recordAuditLog({
+        actor: storedToken.user,
+        action: 'auth.token.refresh_replay',
+        resourceType: 'user',
+        resourceId: storedToken.user.toString(),
+        status: 'failure',
+        metadata: { reason: 'revoked_refresh_token_reused' },
+      });
     }
     throw new ApiError(401, 'Invalid refresh token', 'INVALID_TOKEN');
   }
@@ -234,14 +243,17 @@ export const refreshUser = async (refreshToken) => {
 
 export const logoutUser = async (refreshToken) => {
   if (!refreshToken) {
-    return;
+    return null;
   }
 
   // Hash lookup works even if the refresh token JWT itself has already expired.
-  await RefreshToken.updateOne(
+  const revoked = await RefreshToken.findOneAndUpdate(
     { tokenHash: hashToken(refreshToken), isRevoked: false },
-    { $set: { isRevoked: true, revokedAt: new Date() } }
-  );
+    { $set: { isRevoked: true, revokedAt: new Date() } },
+    { returnDocument: 'after' }
+  ).select('user');
+
+  return revoked ? revoked.user.toString() : null;
 };
 
 export const getUserProfile = (user) => toSafeUser(user);
@@ -251,10 +263,10 @@ export const requestPasswordReset = async (email) => {
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(token);
 
-  const user = await User.findOne({ email }).select('_id email');
+  const user = await User.findOne({ email }).select('_id email role');
 
   if (!user) {
-    return;
+    return null;
   }
 
   // Requesting a new reset link replaces any previous outstanding link for this user.
@@ -269,6 +281,8 @@ export const requestPasswordReset = async (email) => {
   );
 
   await sendPasswordResetEmail({ to: user.email, token });
+
+  return { id: user._id.toString(), email: user.email, role: user.role };
 };
 
 export const resetPassword = async (token, newPassword) => {
@@ -304,4 +318,6 @@ export const resetPassword = async (token, newPassword) => {
 
   // Invalidate all existing refresh sessions after a credential reset.
   await revokeTokenFamily(user._id);
+
+  return toSafeUser(user);
 };

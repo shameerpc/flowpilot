@@ -10,6 +10,7 @@ import DashboardPage from '../pages/dashboard/DashboardPage';
 import WebsitesPage from '../pages/websites/WebsitesPage';
 import SubscriptionPage from '../pages/subscription/SubscriptionPage';
 import ProfilePage from '../pages/profile/ProfilePage';
+import AuditLogsPage from '../pages/audit-logs/AuditLogsPage';
 import ErrorState from '../components/common/ErrorState';
 import Logo from '../components/ui/Logo';
 
@@ -85,6 +86,7 @@ export default function AppRoutes() {
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/websites" element={<WebsitesPage />} />
           <Route path="/subscription" element={<SubscriptionPage />} />
+          <Route path="/audit-logs" element={<AuditLogsPage />} />
           <Route path="/profile" element={<ProfilePage />} />
           {/* Role-protected routes can be added here using <RoleRoute allowedRoles={['admin']} /> */}
         </Route>
