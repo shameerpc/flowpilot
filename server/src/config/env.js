@@ -1,3 +1,4 @@
+
 import dotenv from 'dotenv';
 
 dotenv.config({ quiet: true });
@@ -10,6 +11,7 @@ const REQUIRED_VARIABLES = [
   'REFRESH_TOKEN_EXPIRES_IN',
 ];
 
+// 1. Validate required environment variables first
 const missingVariables = REQUIRED_VARIABLES.filter(
   (name) => !process.env[name] || !process.env[name].trim()
 );
@@ -21,6 +23,25 @@ if (missingVariables.length > 0) {
   );
 }
 
+// 2. Validate JWT secrets
+const accessSecret = process.env.JWT_ACCESS_SECRET.trim();
+const refreshSecret = process.env.JWT_REFRESH_SECRET.trim();
+
+if (Buffer.byteLength(accessSecret, 'utf8') < 32) {
+  throw new Error('JWT_ACCESS_SECRET must be at least 32 bytes.');
+}
+
+if (Buffer.byteLength(refreshSecret, 'utf8') < 32) {
+  throw new Error('JWT_REFRESH_SECRET must be at least 32 bytes.');
+}
+
+if (accessSecret === refreshSecret) {
+  throw new Error(
+    'JWT access and refresh secrets must be different.'
+  );
+}
+
+// 3. Token duration configuration
 const DURATION_UNITS_IN_MS = {
   ms: 1,
   s: 1_000,
@@ -43,7 +64,7 @@ const parseDuration = (rawValue, variableName) => {
   const unit = (match[2] || 's').toLowerCase();
 
   return {
-    // Numeric strings must be numbers for jsonwebtoken to interpret them as seconds.
+    // Numeric strings must be numbers for jsonwebtoken.
     jwtExpiresIn: /^\d+$/.test(value) ? Number(value) : value,
     ttlMs: amount * DURATION_UNITS_IN_MS[unit],
   };
@@ -53,28 +74,108 @@ const accessTokenDuration = parseDuration(
   process.env.ACCESS_TOKEN_EXPIRES_IN,
   'ACCESS_TOKEN_EXPIRES_IN'
 );
+
 const refreshTokenDuration = parseDuration(
   process.env.REFRESH_TOKEN_EXPIRES_IN,
   'REFRESH_TOKEN_EXPIRES_IN'
 );
 
+// 4. Validate PORT
 const port = Number(process.env.PORT || 5000);
+
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('PORT must be an integer between 1 and 65535.');
 }
 
+// 5. Environment configuration
 const nodeEnv = process.env.NODE_ENV || 'development';
 
+// 6. Allowed client/CORS origins from CLIENT_URL (single origin or comma-separated list).
+// The first origin is also used to build password reset links (`env.clientUrl`).
+const rawClientOrigins = (process.env.CLIENT_URL || '')
+  .split(',')
+  .map((value) => value.trim())
+  .filter(Boolean);
+
+if (nodeEnv === 'production' && rawClientOrigins.length === 0) {
+  throw new Error(
+    'CLIENT_URL must be set to at least one public https:// frontend origin when NODE_ENV=production.'
+  );
+}
+
+const clientOriginInputs =
+  rawClientOrigins.length > 0 ? rawClientOrigins : ['http://localhost:5173'];
+
+const parseClientOrigin = (rawOrigin) => {
+  if (rawOrigin.includes('*')) {
+    throw new Error(
+      'CLIENT_URL must list explicit origins only; wildcards (*) are not allowed.'
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    throw new Error(`CLIENT_URL entry "${rawOrigin}" must be a valid http(s) URL.`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`CLIENT_URL entry "${rawOrigin}" must use http or https.`);
+  }
+
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== '/' ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error(
+      `CLIENT_URL entry "${rawOrigin}" must be an origin only (scheme + host, no path, query, hash, or credentials).`
+    );
+  }
+
+  if (nodeEnv === 'production') {
+    const hostname = parsed.hostname.toLowerCase();
+    const isLocalhost =
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname === '::1' ||
+      hostname === '[::1]';
+
+    if (parsed.protocol !== 'https:' || isLocalhost) {
+      throw new Error(
+        `CLIENT_URL entry "${rawOrigin}" must be a public https:// origin when NODE_ENV=production.`
+      );
+    }
+  }
+
+  // Normalizes away trailing slashes (Origin headers never include a trailing slash).
+  return parsed.origin;
+};
+
+const corsOrigins = Object.freeze([
+  ...new Set(clientOriginInputs.map(parseClientOrigin)),
+]);
+
+// 7. Export immutable environment configuration
 export const env = Object.freeze({
   port,
   mongoUri: process.env.MONGO_URI.trim(),
-  jwtAccessSecret: process.env.JWT_ACCESS_SECRET.trim(),
-  jwtRefreshSecret: process.env.JWT_REFRESH_SECRET.trim(),
+
+  jwtAccessSecret: accessSecret,
+  jwtRefreshSecret: refreshSecret,
+
   accessTokenExpiresIn: accessTokenDuration.jwtExpiresIn,
   refreshTokenExpiresIn: refreshTokenDuration.jwtExpiresIn,
+
   accessTokenTtlMs: accessTokenDuration.ttlMs,
   refreshTokenTtlMs: refreshTokenDuration.ttlMs,
-  clientUrl: process.env.CLIENT_URL?.trim() || 'http://localhost:5173',
+
+  clientUrl: corsOrigins[0],
+  corsOrigins,
+
   nodeEnv,
   isProduction: nodeEnv === 'production',
 });

@@ -41,11 +41,24 @@ const userSchema = new mongoose.Schema(
       lowercase: true,
       trim: true,
     },
+    // SHA-256 digest of the password-reset token; raw token is never persisted.
+    passwordResetTokenHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
   },
   {
     timestamps: true,
   }
 );
+
+userSchema.index({ passwordResetTokenHash: 1 }, { sparse: true });
 
 userSchema.pre('save', async function hashPassword() {
   if (!this.isModified('password')) {
@@ -62,6 +75,8 @@ userSchema.methods.comparePassword = function comparePassword(candidatePassword)
 userSchema.set('toJSON', {
   transform: (doc, ret) => {
     delete ret.password;
+    delete ret.passwordResetTokenHash;
+    delete ret.passwordResetExpiresAt;
     delete ret.__v;
     return ret;
   },

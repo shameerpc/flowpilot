@@ -15,7 +15,7 @@ export const authenticate = asyncHandler(async (req, res, next) => {
 
   let payload;
   try {
-    payload = jwt.verify(token, env.jwtAccessSecret);
+    payload = jwt.verify(token, env.jwtAccessSecret, { algorithms: ['HS256'] });
   } catch (error) {
     if (error.name === 'TokenExpiredError') {
       throw new ApiError(401, 'Access token has expired', 'TOKEN_EXPIRED');

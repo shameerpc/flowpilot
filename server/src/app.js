@@ -5,15 +5,29 @@ import cookieParser from 'cookie-parser';
 import mongoose from 'mongoose';
 import { env } from './config/env.js';
 import authRoutes from './routes/authRoutes.js';
+import planRoutes from './routes/planRoutes.js';
+import subscriptionRoutes from './routes/subscriptionRoutes.js';
+import websiteRoutes from './routes/websiteRoutes.js';
 import { notFoundHandler, errorHandler } from './middleware/errorMiddleware.js';
 
 const app = express();
 
 app.disable('x-powered-by');
+// Trust exactly one proxy hop (Render's load balancer) so req.ip reflects the real
+// client IP for rate limiting and express-rate-limit v8 accepts X-Forwarded-For.
+app.set('trust proxy', 1);
 app.use(helmet());
 app.use(
   cors({
-    origin: env.clientUrl,
+    origin(origin, callback) {
+      // Requests without an Origin header (health checks, curl, same-origin) are not
+      // subject to browser CORS; allow them through without CORS headers.
+      if (!origin || env.corsOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      // Disallowed origins get no Access-Control-Allow-Origin header (never '*').
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
@@ -33,6 +47,9 @@ app.get('/api/health', (req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/plans', planRoutes);
+app.use('/api/subscriptions', subscriptionRoutes);
+app.use('/api/websites', websiteRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);
