@@ -14,6 +14,12 @@ services:
         value: 15m
       - key: REFRESH_TOKEN_EXPIRES_IN
         value: 7d
+      - key: ENABLE_CRON_JOBS
+        value: "false"
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: OPENAI_TIMEOUT_MS
+        value: "25000"
       - key: MONGO_URI
         sync: false
       - key: JWT_ACCESS_SECRET
@@ -21,4 +27,26 @@ services:
       - key: JWT_REFRESH_SECRET
         sync: false
       - key: CLIENT_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: AI_PROVIDER
+        sync: false
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        sync: false
+      - key: AI_BASE_URL
+        sync: false
+      - key: PAGESPEED_API_KEY
+        sync: false
+      - key: VERIFY_URL_REACHABILITY
+        sync: false
+      - key: BILLING_PROVIDER
+        value: mock
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
         sync: false

@@ -10,6 +10,11 @@ import {
   generateSuggestions,
   listSuggestions,
 } from '../controllers/aiSuggestionController.js';
+import {
+  triggerWebsiteAudit,
+  getWebsiteAudits,
+  getWebsiteAuditById,
+} from '../controllers/auditController.js';
 import { authenticate } from '../middleware/authMiddleware.js';
 import { aiSuggestionsLimiter } from '../middleware/rateLimitMiddleware.js';
 import { validate } from '../middleware/validateMiddleware.js';
@@ -39,5 +44,9 @@ router.post(
   generateSuggestions
 );
 router.get('/:id/suggestions', listSuggestions);
+
+router.post('/:id/audits', triggerWebsiteAudit);
+router.get('/:id/audits', getWebsiteAudits);
+router.get('/:id/audits/:runId', getWebsiteAuditById);
 
 export default router;

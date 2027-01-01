@@ -9,6 +9,7 @@ import ForgotPasswordPage from '../pages/auth/ForgotPasswordPage';
 import ResetPasswordPage from '../pages/auth/ResetPasswordPage';
 import DashboardPage from '../pages/dashboard/DashboardPage';
 import WebsitesPage from '../pages/websites/WebsitesPage';
+import WebsiteDetailPage from '../pages/websites/WebsiteDetailPage';
 import SubscriptionPage from '../pages/subscription/SubscriptionPage';
 import ProfilePage from '../pages/profile/ProfilePage';
 import AuditLogsPage from '../pages/audit-logs/AuditLogsPage';
@@ -87,6 +88,7 @@ export default function AppRoutes() {
         <Route element={<DashboardLayout />}>
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/websites" element={<WebsitesPage />} />
+          <Route path="/websites/:id" element={<WebsiteDetailPage />} />
           <Route path="/subscription" element={<SubscriptionPage />} />
           <Route path="/audit-logs" element={<AuditLogsPage />} />
           <Route path="/profile" element={<ProfilePage />} />

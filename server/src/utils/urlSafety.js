@@ -1,6 +1,12 @@
 import net from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
 import dns from 'node:dns/promises';
+import axios from 'axios';
 import { ApiError } from './ApiError.js';
+
+export const FLOWPILOT_USER_AGENT = 'FlowPilotBot/1.0 (+https://flowpilot.app)';
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
 const MAX_URL_LENGTH = 2048;
 const DNS_LOOKUP_TIMEOUT_MS = 5000;
@@ -269,6 +275,7 @@ const assertDnsResolvesToPublicIps = async (hostname, lookupFn) => {
 
   // Check EVERY resolved record: mixed public+private answers (round-robin DNS
   // rebinding) must not be allowed. Never include resolved internal IPs in errors.
+  const validatedRecords = [];
   for (const record of records) {
     const address = typeof record === 'string' ? record : record?.address;
     if (!isPublicIpAddress(address)) {
@@ -278,7 +285,13 @@ const assertDnsResolvesToPublicIps = async (hostname, lookupFn) => {
         'URL_NOT_ALLOWED'
       );
     }
+    validatedRecords.push({
+      address,
+      family: net.isIP(address) || (typeof record === 'object' ? record?.family : 4) || 4,
+    });
   }
+
+  return validatedRecords;
 };
 
 // Validates and canonicalizes a website URL and performs SSRF checks (syntax,
@@ -344,8 +357,14 @@ export const normalizeAndValidateWebsiteUrl = async (rawUrl, options = {}) => {
 
   const { isIp } = assertHostnameAllowed(cleanHostname);
 
+  let addresses = [];
   if (!isIp) {
-    await assertDnsResolvesToPublicIps(cleanHostname, options.lookup ?? defaultLookup);
+    addresses = await assertDnsResolvesToPublicIps(
+      cleanHostname,
+      options.lookup ?? defaultLookup
+    );
+  } else {
+    addresses = [{ address: cleanHostname, family: net.isIP(cleanHostname) }];
   }
 
   parsed.hash = '';
@@ -358,5 +377,177 @@ export const normalizeAndValidateWebsiteUrl = async (rawUrl, options = {}) => {
     url: normalizedUrl,
     normalizedUrl,
     hostname: cleanHostname,
+    addresses,
   };
+};
+
+// Pins the socket connection to a pre-validated public IP to prevent DNS-rebinding TOCTOU.
+const createPinnedAgents = (pinned) => {
+  const pinnedLookup = (_hostname, _opts, cb) => {
+    cb(null, pinned.address, pinned.family || 4);
+  };
+  return {
+    httpAgent: new http.Agent({ lookup: pinnedLookup, keepAlive: false }),
+    httpsAgent: new https.Agent({ lookup: pinnedLookup, keepAlive: false }),
+  };
+};
+
+// Performs an SSRF-safe HTTP request with manual redirect validation, IP pinning,
+// timeout, clear User-Agent, and strict body-size cap.
+export const ssrfSafeFetch = async (
+  rawUrl,
+  {
+    method = 'GET',
+    timeoutMs = 10_000,
+    maxRedirects = 5,
+    maxBytes = 2 * 1024 * 1024,
+    userAgent = FLOWPILOT_USER_AGENT,
+    accept = 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+    lookup,
+    httpClient = axios,
+  } = {}
+) => {
+  let currentUrl = rawUrl;
+  let currentMethod = method.toUpperCase();
+  const startedAt = Date.now();
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const validated = await normalizeAndValidateWebsiteUrl(currentUrl, { lookup });
+    const pinned = validated.addresses?.[0];
+    const agents = pinned ? createPinnedAgents(pinned) : {};
+
+    const response = await httpClient.request({
+      url: validated.normalizedUrl,
+      method: currentMethod,
+      timeout: timeoutMs,
+      maxRedirects: 0,
+      maxContentLength: maxBytes,
+      maxBodyLength: maxBytes,
+      responseType: 'text',
+      transformResponse: [(data) => data],
+      validateStatus: () => true,
+      headers: {
+        'User-Agent': userAgent,
+        Accept: accept,
+      },
+      ...agents,
+    });
+
+    const statusCode = response?.status;
+    const location = response?.headers?.location || response?.headers?.Location;
+
+    if (REDIRECT_STATUS_CODES.has(statusCode) && location) {
+      if (hop === maxRedirects) {
+        throw new ApiError(400, 'Website exceeded maximum redirect limit', 'URL_UNREACHABLE');
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, validated.normalizedUrl).toString();
+      } catch {
+        throw new ApiError(400, 'Website returned an invalid redirect URL', 'URL_UNREACHABLE');
+      }
+      currentUrl = nextUrl;
+      if (statusCode === 303 || ((statusCode === 301 || statusCode === 302) && currentMethod === 'POST')) {
+        currentMethod = 'GET';
+      }
+      continue;
+    }
+
+    const bodyText = typeof response?.data === 'string' ? response.data : '';
+    const responseTimeMs = Math.max(0, Date.now() - startedAt);
+    const contentLengthHeader = Number(response?.headers?.['content-length']);
+    const pageSizeBytes =
+      Number.isFinite(contentLengthHeader) && contentLengthHeader >= 0
+        ? contentLengthHeader
+        : Buffer.byteLength(bodyText, 'utf8');
+
+    return {
+      url: validated.normalizedUrl,
+      statusCode,
+      headers: response?.headers || {},
+      data: bodyText,
+      responseTimeMs,
+      pageSizeBytes,
+      redirects: hop,
+    };
+  }
+
+  throw new ApiError(400, 'Website exceeded maximum redirect limit', 'URL_UNREACHABLE');
+};
+
+// Live HEAD/GET reachability probe run before saving a website.
+// Fails with 400 URL_UNREACHABLE if the domain is unreachable, times out, returns 404, or 5xx.
+export const checkUrlReachability = async (
+  rawUrl,
+  {
+    timeoutMs = 8_000,
+    maxRedirects = 5,
+    userAgent = FLOWPILOT_USER_AGENT,
+    lookup,
+    httpClient = axios,
+  } = {}
+) => {
+  try {
+    let result = await ssrfSafeFetch(rawUrl, {
+      method: 'HEAD',
+      timeoutMs,
+      maxRedirects,
+      maxBytes: 64 * 1024,
+      userAgent,
+      lookup,
+      httpClient,
+    });
+
+    // Some servers reject HEAD (400/403/405/501); retry with GET once.
+    if ([400, 403, 405, 501].includes(result.statusCode)) {
+      result = await ssrfSafeFetch(rawUrl, {
+        method: 'GET',
+        timeoutMs,
+        maxRedirects,
+        maxBytes: 256 * 1024,
+        userAgent,
+        lookup,
+        httpClient,
+      });
+    }
+
+    if (result.statusCode === 404 || result.statusCode === 410) {
+      throw new ApiError(
+        400,
+        `Website URL returned HTTP ${result.statusCode} (page not found)`,
+        'URL_UNREACHABLE'
+      );
+    }
+
+    if (result.statusCode >= 500) {
+      throw new ApiError(
+        400,
+        `Website server is currently unavailable (HTTP ${result.statusCode})`,
+        'URL_UNREACHABLE'
+      );
+    }
+
+    return {
+      reachable: true,
+      statusCode: result.statusCode,
+      finalUrl: result.url,
+      responseTimeMs: result.responseTimeMs,
+    };
+  } catch (error) {
+    if (error instanceof ApiError) {
+      throw error;
+    }
+    if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') {
+      throw new ApiError(
+        400,
+        'Website did not respond in time (connection timed out)',
+        'URL_UNREACHABLE'
+      );
+    }
+    throw new ApiError(
+      400,
+      'Website domain could not be reached. Please verify the URL is live and publicly accessible.',
+      'URL_UNREACHABLE'
+    );
+  }
 };

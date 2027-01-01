@@ -1,0 +1,89 @@
+name: FlowPilot CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+      - 'fix/**'
+      - 'chore/**'
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  client:
+    name: Client (Lint & Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install client dependencies
+        run: npm ci
+
+      - name: Run Oxlint
+        run: npm run lint
+
+      - name: Build production bundle
+        env:
+          VITE_API_URL: https://ci-placeholder.example.com/api
+        run: npm run build
+
+  server:
+    name: Server (Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+
+    services:
+      mongodb:
+        image: mongo:8
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ ping: 1 })'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      NODE_ENV: test
+      ENABLE_CRON_JOBS: 'false'
+      VERIFY_URL_REACHABILITY: 'false'
+      MONGO_URI: mongodb://127.0.0.1:27017/flowpilot_ci
+      TEST_MONGO_URI: mongodb://127.0.0.1:27017/flowpilot_ci_test
+      JWT_ACCESS_SECRET: ci-only-dummy-access-secret-value-at-least-32-bytes-long
+      JWT_REFRESH_SECRET: ci-only-dummy-refresh-secret-value-at-least-32-bytes-long
+      ACCESS_TOKEN_EXPIRES_IN: 15m
+      REFRESH_TOKEN_EXPIRES_IN: 7d
+      CLIENT_URL: http://localhost:5173
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install server dependencies
+        run: npm ci
+
+      - name: Run backend tests
+        run: npm test

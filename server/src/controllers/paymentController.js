@@ -2,6 +2,7 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 import { ApiError } from '../utils/ApiError.js';
 import {
   createPaymentOrder,
+  confirmMockPayment,
   verifyAndActivatePayment,
   markPaymentCancelledOrFailed,
   processRazorpayWebhook,
@@ -21,6 +22,7 @@ export const createOrder = asyncHandler(async (req, res) => {
     resourceType: 'payment',
     resourceId: result.payment.id,
     metadata: {
+      provider: result.provider,
       orderId: result.orderId,
       plan: result.plan,
       billingCycle: result.billingCycle,
@@ -33,6 +35,22 @@ export const createOrder = asyncHandler(async (req, res) => {
   res.status(201).json({
     success: true,
     message: 'Payment order created successfully',
+    data: result,
+  });
+});
+
+export const confirmMock = asyncHandler(async (req, res) => {
+  const result = await confirmMockPayment(req.user._id, req.body);
+
+  res.status(200).json({
+    success: true,
+    message: result.alreadyProcessed
+      ? 'Payment was already processed'
+      : req.body.outcome === 'failed'
+        ? 'Simulated payment marked as failed'
+        : req.body.outcome === 'cancelled'
+          ? 'Simulated payment cancelled'
+          : 'Simulated payment confirmed and subscription activated',
     data: result,
   });
 });

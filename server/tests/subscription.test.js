@@ -146,6 +146,9 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
           name: 'Free',
           maxWebsites: 1,
           monthlyAudits: 5,
+          shortestScheduleMinutes: 1440,
+          aiSuggestions: false,
+          queuePriority: 1,
           currency: 'INR',
           pricing: { monthly: 0, yearly: 0 },
         },
@@ -154,14 +157,20 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
           name: 'Pro',
           maxWebsites: 10,
           monthlyAudits: 100,
+          shortestScheduleMinutes: 60,
+          aiSuggestions: true,
+          queuePriority: 2,
           currency: 'INR',
           pricing: { monthly: 49900, yearly: 499000 },
         },
         {
           id: 'business',
           name: 'Business',
-          maxWebsites: 50,
+          maxWebsites: null,
           monthlyAudits: 500,
+          shortestScheduleMinutes: 15,
+          aiSuggestions: true,
+          queuePriority: 3,
           currency: 'INR',
           pricing: { monthly: 149900, yearly: 1499000 },
         },
@@ -257,7 +266,13 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
       assert.equal(sub.paymentProvider, null);
       assert.equal(sub.paymentReference, null);
       assert.ok(sub.startDate);
-      assert.deepEqual(sub.limits, { maxWebsites: 1, monthlyAudits: 5 });
+      assert.deepEqual(sub.limits, {
+        maxWebsites: 1,
+        monthlyAudits: 5,
+        shortestScheduleMinutes: 1440,
+        aiSuggestions: false,
+        queuePriority: 1,
+      });
       assert.equal(sub.usage.auditsUsed, 0);
       assert.equal(sub.usage.monthlyAuditLimit, 5);
       assert.equal(sub.usage.remainingAudits, 5);
@@ -304,7 +319,13 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
       assert.equal(proSub.billingCycle, 'monthly');
       assert.equal(proSub.paymentProvider, 'development');
       assert.match(proSub.paymentReference, /^dev_[0-9a-f-]{36}$/);
-      assert.deepEqual(proSub.limits, { maxWebsites: 10, monthlyAudits: 100 });
+      assert.deepEqual(proSub.limits, {
+        maxWebsites: 10,
+        monthlyAudits: 100,
+        shortestScheduleMinutes: 60,
+        aiSuggestions: true,
+        queuePriority: 2,
+      });
 
       const startMs = new Date(proSub.startDate).getTime();
       const endMs = new Date(proSub.endDate).getTime();
@@ -328,7 +349,13 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
       assert.equal(businessSub.id, initialId);
       assert.equal(businessSub.plan, 'business');
       assert.equal(businessSub.billingCycle, 'yearly');
-      assert.deepEqual(businessSub.limits, { maxWebsites: 50, monthlyAudits: 500 });
+      assert.deepEqual(businessSub.limits, {
+        maxWebsites: null,
+        monthlyAudits: 500,
+        shortestScheduleMinutes: 15,
+        aiSuggestions: true,
+        queuePriority: 3,
+      });
       const businessDays =
         (new Date(businessSub.endDate).getTime() - new Date(businessSub.startDate).getTime()) /
         (24 * 60 * 60 * 1000);
@@ -343,7 +370,13 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
       assert.equal(freeSub.endDate, null);
       assert.equal(freeSub.paymentProvider, null);
       assert.equal(freeSub.paymentReference, null);
-      assert.deepEqual(freeSub.limits, { maxWebsites: 1, monthlyAudits: 5 });
+      assert.deepEqual(freeSub.limits, {
+        maxWebsites: 1,
+        monthlyAudits: 5,
+        shortestScheduleMinutes: 1440,
+        aiSuggestions: false,
+        queuePriority: 1,
+      });
       assert.equal((await User.findById(userId)).subscriptionPlan, 'free');
 
       assert.equal(await Subscription.countDocuments({ user: userId }), 1);
@@ -457,7 +490,17 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
 
       await expectLimitAt('free', 1);
       await expectLimitAt('pro', 10);
-      await expectLimitAt('business', 50);
+
+      // Business plan has unlimited websites (maxWebsites: null).
+      await upgradeSubscriptionPlan(userId, { plan: 'business' });
+      const bizCheck = await checkWebsiteLimit(userId, async () => 500, { additional: 10 });
+      assert.deepEqual(bizCheck, {
+        allowed: true,
+        plan: 'business',
+        maxWebsites: null,
+        currentCount: 500,
+        remaining: null,
+      });
 
       // Default free plan with 0 existing websites can create its 1 website.
       await upgradeSubscriptionPlan(userId, { plan: 'free' });
@@ -804,7 +847,13 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
       assert.equal(sub.effectivePlan, 'free');
       assert.equal(sub.isActive, false);
       assert.equal(sub.isExpired, true);
-      assert.deepEqual(sub.limits, { maxWebsites: 1, monthlyAudits: 5 });
+      assert.deepEqual(sub.limits, {
+        maxWebsites: 1,
+        monthlyAudits: 5,
+        shortestScheduleMinutes: 1440,
+        aiSuggestions: false,
+        queuePriority: 1,
+      });
 
       // Persisted in DB and mirrored onto User.subscriptionPlan for auth profile.
       assert.equal((await Subscription.findOne({ user: userId }).lean()).status, 'expired');
@@ -885,7 +934,13 @@ describe('Subscription and plan management APIs', { concurrency: false }, () => 
       assert.equal(cancelledPastSub.effectivePlan, 'free');
       assert.equal(cancelledPastSub.isActive, false);
       assert.equal(cancelledPastSub.isExpired, true);
-      assert.deepEqual(cancelledPastSub.limits, { maxWebsites: 1, monthlyAudits: 5 });
+      assert.deepEqual(cancelledPastSub.limits, {
+        maxWebsites: 1,
+        monthlyAudits: 5,
+        shortestScheduleMinutes: 1440,
+        aiSuggestions: false,
+        queuePriority: 1,
+      });
       await assert.rejects(
         checkWebsiteLimit(userId, async () => 1),
         (err) => err.code === 'WEBSITE_LIMIT_EXCEEDED'

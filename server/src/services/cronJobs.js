@@ -1,9 +1,15 @@
 import Subscription from '../models/Subscription.js';
 import User from '../models/User.js';
+import Website from '../models/Website.js';
+import AuditRun from '../models/AuditRun.js';
 import JobLock from '../models/JobLock.js';
+import { SCHEDULE_MINUTES } from '../config/plans.js';
 import { recordAuditLog } from './auditLogService.js';
+import { enqueueAuditRun, executeAuditRun } from './auditService.js';
 
 const MAX_INDIVIDUAL_SUB_AUDIT_LOGS = 50;
+const MAX_DUE_SITES_PER_TICK = 25;
+const MAX_RUNS_PROCESSED_PER_TICK = 10;
 
 // Idempotently expires active subscriptions past endDate and syncs User.subscriptionPlan mirror.
 export const expireDueSubscriptionsJob = async ({ now = new Date() } = {}) => {
@@ -116,7 +122,73 @@ export const cleanupStaleJobLocksJob = async ({
   };
 };
 
+// Finds due active websites, enqueues idempotent AuditRun records with plan priority,
+// advances nextAuditAt, and processes queued/retry-due runs (Business priority first).
+export const dispatchScheduledAuditsJob = async ({
+  now = new Date(),
+  executeOptions = {},
+} = {}) => {
+  const dueWebsites = await Website.find({
+    status: 'active',
+    isPausedByPlan: { $ne: true },
+    nextAuditAt: { $ne: null, $lte: now },
+  })
+    .sort({ nextAuditAt: 1, _id: 1 })
+    .limit(MAX_DUE_SITES_PER_TICK)
+    .lean();
+
+  let enqueuedCount = 0;
+  for (const site of dueWebsites) {
+    const { created } = await enqueueAuditRun(site.user, site, {
+      trigger: 'scheduled',
+      now,
+    });
+    if (created) enqueuedCount += 1;
+
+    const intervalMinutes = SCHEDULE_MINUTES[site.schedule] || 1440;
+    await Website.updateOne(
+      { _id: site._id },
+      { $set: { nextAuditAt: new Date(now.getTime() + intervalMinutes * 60_000) } }
+    );
+  }
+
+  const queuedRuns = await AuditRun.find({
+    status: 'queued',
+    $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }],
+  })
+    .sort({ priority: -1, createdAt: 1 })
+    .limit(MAX_RUNS_PROCESSED_PER_TICK)
+    .select('_id')
+    .lean();
+
+  let completedCount = 0;
+  let failedCount = 0;
+  let retryingCount = 0;
+
+  for (const item of queuedRuns) {
+    const outcome = await executeAuditRun(item._id, { now, ...executeOptions });
+    if (outcome.status === 'completed') completedCount += 1;
+    else if (outcome.status === 'retrying') retryingCount += 1;
+    else if (outcome.status === 'failed') failedCount += 1;
+  }
+
+  return {
+    dueWebsitesFound: dueWebsites.length,
+    enqueuedCount,
+    processedCount: queuedRuns.length,
+    completedCount,
+    retryingCount,
+    failedCount,
+  };
+};
+
 export const CRON_JOB_DEFINITIONS = Object.freeze([
+  Object.freeze({
+    name: 'dispatch_scheduled_audits',
+    schedule: '* * * * *', // Every minute (UTC)
+    leaseMs: 4 * 60 * 1000,
+    handler: dispatchScheduledAuditsJob,
+  }),
   Object.freeze({
     name: 'expire_subscriptions',
     schedule: '*/15 * * * *', // Every 15 minutes (UTC)

@@ -9,7 +9,19 @@ const STATUS_OPTIONS = [
   { value: 'inactive', label: 'Inactive' },
 ];
 
-const emptyForm = { name: '', url: '', status: 'active' };
+const SCHEDULE_OPTIONS = [
+  { value: 'daily', label: 'Daily', minPlan: 'free', minutes: 1440 },
+  { value: 'hourly', label: 'Hourly (Pro & Business)', minPlan: 'pro', minutes: 60 },
+  { value: 'every_15m', label: 'Every 15 min (Business)', minPlan: 'business', minutes: 15 },
+];
+
+const PLAN_MIN_MINUTES = {
+  free: 1440,
+  pro: 60,
+  business: 15,
+};
+
+const emptyForm = { name: '', url: '', status: 'active', schedule: 'daily' };
 
 function validate(values) {
   const errors = {};
@@ -26,10 +38,23 @@ function validate(values) {
     errors.status = 'Status must be active or inactive.';
   }
 
+  if (!['daily', 'hourly', 'every_15m'].includes(values.schedule)) {
+    errors.schedule = 'Schedule must be daily, hourly, or every_15m.';
+  }
+
   return errors;
 }
 
-export default function WebsiteFormModal({ isOpen, mode, initialWebsite, isSubmitting, serverFieldErrors, onClose, onSubmit }) {
+export default function WebsiteFormModal({
+  isOpen,
+  mode,
+  initialWebsite,
+  currentPlan = 'free',
+  isSubmitting,
+  serverFieldErrors,
+  onClose,
+  onSubmit,
+}) {
   const isEdit = mode === 'edit';
   const [values, setValues] = useState(emptyForm);
   const [touched, setTouched] = useState({});
@@ -37,12 +62,12 @@ export default function WebsiteFormModal({ isOpen, mode, initialWebsite, isSubmi
   const [editedState, setEditedState] = useState({ errorsRef: null, fields: {} });
   const initStateRef = useRef({ isOpen: false, websiteId: null, mode: 'create' });
 
+  const minAllowedMinutes = PLAN_MIN_MINUTES[currentPlan] ?? 1440;
+
   useEffect(() => {
     const websiteId = isEdit ? initialWebsite?.id ?? null : null;
     const prev = initStateRef.current;
 
-    // Seed form values when the dialog opens (or switches target), not on every
-    // object identity change from a background detail refresh while typing.
     if (isOpen && (!prev.isOpen || prev.websiteId !== websiteId || prev.mode !== mode)) {
       setValues(
         isEdit && initialWebsite
@@ -50,6 +75,7 @@ export default function WebsiteFormModal({ isOpen, mode, initialWebsite, isSubmi
               name: initialWebsite.name || '',
               url: initialWebsite.url || '',
               status: initialWebsite.status || 'active',
+              schedule: initialWebsite.schedule || 'daily',
             }
           : emptyForm
       );
@@ -103,13 +129,14 @@ export default function WebsiteFormModal({ isOpen, mode, initialWebsite, isSubmi
     if (isSubmitting) return;
     const errors = validate(values);
     setLocalErrors(errors);
-    setTouched({ name: true, url: true, status: true });
+    setTouched({ name: true, url: true, status: true, schedule: true });
     if (Object.keys(errors).length > 0) return;
 
     onSubmit({
       name: values.name.trim(),
       url: values.url.trim(),
       status: values.status,
+      schedule: values.schedule,
     });
   };
 
@@ -118,8 +145,8 @@ export default function WebsiteFormModal({ isOpen, mode, initialWebsite, isSubmi
       title={isEdit ? 'Edit website' : 'Add website'}
       description={
         isEdit
-          ? 'Update the website details. Changing the URL resets verification to pending.'
-          : 'Add a website to your FlowPilot workspace.'
+          ? 'Update website details. Changing the URL resets verification to pending.'
+          : 'Add a live, publicly reachable website to your FlowPilot workspace.'
       }
       isOpen={isOpen}
       onClose={isSubmitting ? () => {} : handleClose}
@@ -153,24 +180,52 @@ export default function WebsiteFormModal({ isOpen, mode, initialWebsite, isSubmi
           disabled={isSubmitting}
           placeholder="https://example.com"
           error={mergedErrors.url}
-          hint="Use a public http or https URL."
+          hint="Use a public, live http or https URL (verified before saving)."
         />
 
-        <Select
-          id="website-status"
-          name="status"
-          label="Status"
-          value={values.status}
-          onChange={handleChange}
-          disabled={isSubmitting}
-          error={mergedErrors.status}
-        >
-          {STATUS_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </Select>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Select
+            id="website-status"
+            name="status"
+            label="Status"
+            value={values.status}
+            onChange={handleChange}
+            disabled={isSubmitting}
+            error={mergedErrors.status}
+          >
+            {STATUS_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            id="website-schedule"
+            name="schedule"
+            label="Audit schedule"
+            value={values.schedule}
+            onChange={handleChange}
+            disabled={isSubmitting}
+            error={mergedErrors.schedule}
+            hint={
+              currentPlan === 'free'
+                ? 'Free plan supports Daily audits. Upgrade for Hourly or 15 min.'
+                : currentPlan === 'pro'
+                  ? 'Pro plan supports Daily & Hourly. Upgrade to Business for 15 min.'
+                  : 'Business plan supports all schedules with priority queue.'
+            }
+          >
+            {SCHEDULE_OPTIONS.map((option) => {
+              const disallowed = option.minutes < minAllowedMinutes;
+              return (
+                <option key={option.value} value={option.value} disabled={disallowed}>
+                  {option.label}
+                </option>
+              );
+            })}
+          </Select>
+        </div>
 
         {isEdit && initialWebsite?.normalizedUrl && initialWebsite.normalizedUrl !== initialWebsite.url ? (
           <Alert tone="info">

@@ -95,15 +95,61 @@ const enableCronJobs =
 
 const openaiApiKey = process.env.OPENAI_API_KEY?.trim() || null;
 const openaiModel = process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
+const openaiBaseUrl = (process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
 const rawOpenaiTimeout = Number(process.env.OPENAI_TIMEOUT_MS || 25_000);
 const openaiTimeoutMs =
   Number.isInteger(rawOpenaiTimeout) && rawOpenaiTimeout >= 1_000 && rawOpenaiTimeout <= 60_000
     ? rawOpenaiTimeout
     : 25_000;
 
+const AI_PROVIDER_BASE_URLS = Object.freeze({
+  openai: openaiBaseUrl,
+  openrouter: 'https://openrouter.ai/api/v1',
+  groq: 'https://api.groq.com/openai/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
+});
+
+const AI_PROVIDER_DEFAULT_MODELS = Object.freeze({
+  openai: openaiModel,
+  openrouter: 'meta-llama/llama-3.1-8b-instruct:free',
+  groq: 'llama-3.3-70b-versatile',
+  gemini: 'gemini-2.0-flash',
+});
+
+const rawAiProvider = process.env.AI_PROVIDER?.trim().toLowerCase() || '';
+const aiProvider = Object.prototype.hasOwnProperty.call(AI_PROVIDER_BASE_URLS, rawAiProvider)
+  ? rawAiProvider
+  : 'openai';
+const aiApiKey = process.env.AI_API_KEY?.trim() || openaiApiKey || null;
+const aiModel = process.env.AI_MODEL?.trim() || AI_PROVIDER_DEFAULT_MODELS[aiProvider] || openaiModel;
+const aiBaseUrl = (
+  (process.env.AI_BASE_URL?.trim() ||
+    (rawAiProvider ? AI_PROVIDER_BASE_URLS[aiProvider] : openaiBaseUrl))
+).replace(/\/+$/, '');
+const pagespeedApiKey = process.env.PAGESPEED_API_KEY?.trim() || null;
+
+// Live HTTP reachability check runs by default in development/production.
+// In test mode it is opt-in so offline unit tests stay deterministic.
+const verifyUrlReachability =
+  nodeEnv === 'test'
+    ? process.env.VERIFY_URL_REACHABILITY?.trim().toLowerCase() === 'true'
+    : process.env.VERIFY_URL_REACHABILITY?.trim().toLowerCase() !== 'false';
+
 const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || null;
 const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || null;
 const razorpayWebhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || null;
+
+// Billing provider selection: explicit BILLING_PROVIDER ('razorpay' | 'mock'), or
+// automatic fallback to 'mock' when neither Razorpay key nor secret is configured.
+const rawBillingProvider = process.env.BILLING_PROVIDER?.trim().toLowerCase() || '';
+const billingProvider =
+  rawBillingProvider === 'mock'
+    ? 'mock'
+    : rawBillingProvider === 'razorpay'
+      ? 'razorpay'
+      : !razorpayKeyId && !razorpayKeySecret
+        ? 'mock'
+        : 'razorpay';
 
 // 6. Allowed client/CORS origins from CLIENT_URL (single origin or comma-separated list).
 // The first origin is also used to build password reset links (`env.clientUrl`).
@@ -196,8 +242,17 @@ export const env = Object.freeze({
 
   openaiApiKey,
   openaiModel,
+  openaiBaseUrl,
   openaiTimeoutMs,
 
+  aiProvider,
+  aiApiKey,
+  aiModel,
+  aiBaseUrl,
+  pagespeedApiKey,
+  verifyUrlReachability,
+
+  billingProvider,
   razorpayKeyId,
   razorpayKeySecret,
   razorpayWebhookSecret,

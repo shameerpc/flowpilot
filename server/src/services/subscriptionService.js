@@ -7,6 +7,7 @@ import {
   BILLING_CYCLES,
   isValidPlanId,
   getPlanConfig,
+  getShortestScheduleForPlan,
   listPlans,
 } from '../config/plans.js';
 import { ApiError } from '../utils/ApiError.js';
@@ -144,6 +145,72 @@ const ensureSubscription = async (userId, now) => {
   }
 };
 
+// Reconciles a user's existing websites with a target plan's entitlements:
+// - Keeps the oldest N websites active (isPausedByPlan: false), pauses excess when N !== null.
+// - Unpauses all websites when target plan has unlimited websites (maxWebsites: null).
+// - Clamps every website's schedule down to the target plan's shortest allowed schedule.
+export const applyPlanDowngradePolicies = async (userId, targetPlanId) => {
+  const WebsiteModel = mongoose.models.Website;
+  if (!WebsiteModel) {
+    return { pausedCount: 0, unpausedCount: 0, clampedScheduleCount: 0 };
+  }
+
+  const planConfig = getPlanConfig(targetPlanId);
+  const shortestSchedule = getShortestScheduleForPlan(targetPlanId);
+  const disallowedSchedules =
+    planConfig.shortestScheduleMinutes >= 1440
+      ? ['hourly', 'every_15m']
+      : planConfig.shortestScheduleMinutes >= 60
+        ? ['every_15m']
+        : [];
+
+  let pausedCount = 0;
+  let unpausedCount = 0;
+
+  if (planConfig.maxWebsites === null) {
+    const res = await WebsiteModel.updateMany(
+      { user: userId, isPausedByPlan: true },
+      { $set: { isPausedByPlan: false } }
+    );
+    unpausedCount = res.modifiedCount;
+  } else {
+    const websites = await WebsiteModel.find({ user: userId })
+      .sort({ createdAt: 1, _id: 1 })
+      .select('_id isPausedByPlan')
+      .lean();
+
+    const keepIds = websites.slice(0, planConfig.maxWebsites).map((w) => w._id);
+    const pauseIds = websites.slice(planConfig.maxWebsites).map((w) => w._id);
+
+    if (keepIds.length > 0) {
+      const keepRes = await WebsiteModel.updateMany(
+        { _id: { $in: keepIds }, isPausedByPlan: true },
+        { $set: { isPausedByPlan: false } }
+      );
+      unpausedCount = keepRes.modifiedCount;
+    }
+
+    if (pauseIds.length > 0) {
+      const pauseRes = await WebsiteModel.updateMany(
+        { _id: { $in: pauseIds }, isPausedByPlan: { $ne: true } },
+        { $set: { isPausedByPlan: true } }
+      );
+      pausedCount = pauseRes.modifiedCount;
+    }
+  }
+
+  let clampedScheduleCount = 0;
+  if (disallowedSchedules.length > 0) {
+    const clampRes = await WebsiteModel.updateMany(
+      { user: userId, schedule: { $in: disallowedSchedules } },
+      { $set: { schedule: shortestSchedule } }
+    );
+    clampedScheduleCount = clampRes.modifiedCount;
+  }
+
+  return { pausedCount, unpausedCount, clampedScheduleCount };
+};
+
 // Resolves the authoritative backend subscription state, applying lazy expiry and
 // monthly usage resets. Never trusts User.subscriptionPlan or client-supplied data.
 export const resolveEffectiveAccess = async (userId, { now = new Date() } = {}) => {
@@ -153,15 +220,17 @@ export const resolveEffectiveAccess = async (userId, { now = new Date() } = {}) 
   await resetUsageWindowIfStale(subscription, start, end);
 
   // Lazily persist expiry if an active subscription's endDate has passed.
+  let justExpired = false;
   if (
     subscription.status === 'active' &&
     subscription.endDate &&
     new Date(subscription.endDate).getTime() <= now.getTime()
   ) {
-    await Subscription.updateOne(
+    const expireRes = await Subscription.updateOne(
       { _id: subscription._id, status: 'active', endDate: { $lte: now } },
       { $set: { status: 'expired' } }
     );
+    justExpired = expireRes.modifiedCount === 1;
   }
 
   subscription = await Subscription.findOne({ user: userId }).lean();
@@ -175,6 +244,10 @@ export const resolveEffectiveAccess = async (userId, { now = new Date() } = {}) 
       ? subscription.plan
       : DEFAULT_PLAN_ID;
   const planConfig = getPlanConfig(planId);
+
+  if (justExpired) {
+    await applyPlanDowngradePolicies(userId, planId);
+  }
 
   // Keep legacy User.subscriptionPlan mirror consistent for auth profile responses.
   await User.updateOne(
@@ -208,6 +281,9 @@ const toPublicSubscription = (access, now = new Date()) => {
     limits: {
       maxWebsites: planConfig.maxWebsites,
       monthlyAudits: planConfig.monthlyAudits,
+      shortestScheduleMinutes: planConfig.shortestScheduleMinutes,
+      aiSuggestions: planConfig.aiSuggestions,
+      queuePriority: planConfig.queuePriority,
     },
     usage: {
       auditsUsed,
@@ -277,6 +353,7 @@ export const upgradeSubscriptionPlan = async (
     }
   );
 
+  await applyPlanDowngradePolicies(userId, plan);
   const access = await resolveEffectiveAccess(userId, { now });
   return toPublicSubscription(access, now);
 };
@@ -325,6 +402,7 @@ export const activateSubscriptionFromPayment = async (
     }
   );
 
+  await applyPlanDowngradePolicies(userId, plan);
   const access = await resolveEffectiveAccess(userId, { now });
   return toPublicSubscription(access, now);
 };
@@ -384,6 +462,18 @@ export const checkWebsiteLimit = async (
   const { planId, planConfig } = await resolveEffectiveAccess(userId, { now });
   const maxWebsites = planConfig.maxWebsites;
   const currentCount = await resolveWebsiteCount(userId, countWebsites);
+
+  // Unlimited websites (Business plan: maxWebsites === null).
+  if (maxWebsites === null) {
+    return {
+      allowed: true,
+      plan: planId,
+      maxWebsites: null,
+      currentCount,
+      remaining: null,
+    };
+  }
+
   const remaining = Math.max(0, maxWebsites - currentCount);
 
   if (currentCount + additional > maxWebsites) {

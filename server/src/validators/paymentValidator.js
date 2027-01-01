@@ -27,6 +27,13 @@ export const cancelPaymentSchema = z.strictObject({
   code: z.string().trim().max(100).optional(),
 });
 
+export const mockConfirmPaymentSchema = z.strictObject({
+  orderId: z.string().trim().min(1, 'Order ID is required').max(100),
+  outcome: z.enum(['success', 'failed', 'cancelled']).optional().default('success'),
+  reason: z.string().trim().max(300).optional(),
+  code: z.string().trim().max(100).optional(),
+});
+
 export const listPaymentsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).max(1000).optional().default(1),
   limit: z.coerce.number().int().min(1).max(50).optional().default(10),

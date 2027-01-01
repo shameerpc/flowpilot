@@ -2,12 +2,23 @@
 // Amounts in `pricing` are in INR paise (100 paise = ₹1). Test Mode initial pricing only.
 export const CURRENCY = 'INR';
 
+export const WEBSITE_SCHEDULES = Object.freeze(['daily', 'hourly', 'every_15m']);
+
+export const SCHEDULE_MINUTES = Object.freeze({
+  daily: 1440,
+  hourly: 60,
+  every_15m: 15,
+});
+
 export const PLANS = Object.freeze({
   free: Object.freeze({
     id: 'free',
     name: 'Free',
     maxWebsites: 1,
     monthlyAudits: 5,
+    shortestScheduleMinutes: 1440, // Daily
+    aiSuggestions: false,
+    queuePriority: 1,
     currency: CURRENCY,
     pricing: Object.freeze({
       monthly: 0,
@@ -19,6 +30,9 @@ export const PLANS = Object.freeze({
     name: 'Pro',
     maxWebsites: 10,
     monthlyAudits: 100,
+    shortestScheduleMinutes: 60, // Hourly
+    aiSuggestions: true,
+    queuePriority: 2,
     currency: CURRENCY,
     pricing: Object.freeze({
       monthly: 49900, // ₹499
@@ -28,8 +42,11 @@ export const PLANS = Object.freeze({
   business: Object.freeze({
     id: 'business',
     name: 'Business',
-    maxWebsites: 50,
+    maxWebsites: null, // Unlimited
     monthlyAudits: 500,
+    shortestScheduleMinutes: 15, // Every 15 min
+    aiSuggestions: true,
+    queuePriority: 3,
     currency: CURRENCY,
     pricing: Object.freeze({
       monthly: 149900, // ₹1,499
@@ -61,6 +78,24 @@ export const getPlanPricePaise = (plan, billingCycle = 'monthly') => {
     return null;
   }
   return PLANS[plan].pricing[billingCycle];
+};
+
+export const getShortestScheduleForPlan = (plan) => {
+  const minutes = getPlanConfig(plan).shortestScheduleMinutes;
+  if (minutes <= 15) return 'every_15m';
+  if (minutes <= 60) return 'hourly';
+  return 'daily';
+};
+
+export const isScheduleAllowedForPlan = (plan, schedule) => {
+  const minutes = SCHEDULE_MINUTES[schedule];
+  if (!minutes) return false;
+  return minutes >= getPlanConfig(plan).shortestScheduleMinutes;
+};
+
+export const clampScheduleForPlan = (plan, schedule) => {
+  if (isScheduleAllowedForPlan(plan, schedule)) return schedule;
+  return getShortestScheduleForPlan(plan);
 };
 
 export const listPlans = () =>

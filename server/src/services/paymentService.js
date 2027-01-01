@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import axios from 'axios';
+import mongoose from 'mongoose';
 import Payment from '../models/Payment.js';
+import Subscription from '../models/Subscription.js';
 import WebhookEvent from '../models/WebhookEvent.js';
 import {
   CURRENCY,
@@ -8,7 +10,10 @@ import {
   BILLING_CYCLES,
   getPlanPricePaise,
 } from '../config/plans.js';
-import { activateSubscriptionFromPayment } from './subscriptionService.js';
+import {
+  activateSubscriptionFromPayment,
+  applyPlanDowngradePolicies,
+} from './subscriptionService.js';
 import { recordAuditLog } from './auditLogService.js';
 import { env } from '../config/env.js';
 import { ApiError } from '../utils/ApiError.js';
@@ -90,17 +95,32 @@ const assertRazorpayTestCredentials = ({ keyId, keySecret }) => {
   }
 };
 
-// Creates a Razorpay order using authoritative server-side pricing from plans.js.
+// Determines the active billing provider ('razorpay' | 'mock').
+// Explicit `options.provider` wins; otherwise falls back to env.billingProvider
+// unless caller explicitly passed Razorpay key credentials in options.
+export const resolveBillingProvider = (options = {}) => {
+  if (options.provider === 'mock' || options.provider === 'razorpay') {
+    return options.provider;
+  }
+  const hasExplicitKeyOverride =
+    options.keyId !== undefined || options.keySecret !== undefined;
+  if (hasExplicitKeyOverride) {
+    return options.keyId || options.keySecret ? 'razorpay' : 'mock';
+  }
+  return env.billingProvider === 'mock' ? 'mock' : 'razorpay';
+};
+
+// Creates a payment order using authoritative server-side pricing from plans.js.
+// Supports both Razorpay Test Mode and the simulated Mock Billing Provider.
 export const createPaymentOrder = async (
   userId,
   { plan, billingCycle = 'monthly' } = {},
   options = {}
 ) => {
+  const provider = resolveBillingProvider(options);
   const keyId = options.keyId !== undefined ? options.keyId : env.razorpayKeyId;
   const keySecret = options.keySecret !== undefined ? options.keySecret : env.razorpayKeySecret;
   const httpClient = options.httpClient || axios;
-
-  assertRazorpayTestCredentials({ keyId, keySecret });
 
   if (!isPaidPlanId(plan)) {
     throw new ApiError(400, 'Plan must be one of: pro, business', 'INVALID_PLAN');
@@ -115,6 +135,36 @@ export const createPaymentOrder = async (
   }
 
   const receipt = `fp_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+
+  if (provider === 'mock') {
+    const orderId = `mock_order_${crypto.randomBytes(8).toString('hex')}`;
+    const payment = await Payment.create({
+      user: userId,
+      plan,
+      billingCycle,
+      amount,
+      currency: CURRENCY,
+      provider: 'mock',
+      razorpayOrderId: orderId,
+      receipt,
+      status: 'created',
+    });
+
+    return {
+      provider: 'mock',
+      keyId: null,
+      orderId,
+      amount,
+      currency: CURRENCY,
+      plan,
+      billingCycle,
+      receipt,
+      payment: toPublicPayment(payment),
+    };
+  }
+
+  assertRazorpayTestCredentials({ keyId, keySecret });
+
   const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
 
   let razorpayOrder;
@@ -142,7 +192,18 @@ export const createPaymentOrder = async (
     razorpayOrder = response?.data;
   } catch (error) {
     if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') {
+      if (env.nodeEnv !== 'test') {
+        console.error('[razorpay] Create order timed out after', RAZORPAY_TIMEOUT_MS, 'ms');
+      }
       throw new ApiError(504, 'Payment gateway timed out. Please try again.', 'PAYMENT_GATEWAY_TIMEOUT');
+    }
+    if (env.nodeEnv !== 'test') {
+      const status = error?.response?.status ?? 'network';
+      const rzpError = error?.response?.data?.error;
+      const code = rzpError?.code || error?.code || 'UNKNOWN';
+      const description = rzpError?.description || error?.message || 'Order creation failed';
+      // Log status/code/description only — never log keyId/keySecret/Authorization headers.
+      console.error(`[razorpay] Create order failed (status=${status}, code=${code}): ${description}`);
     }
     throw new ApiError(502, 'Unable to create payment order right now.', 'PAYMENT_GATEWAY_ERROR');
   }
@@ -164,6 +225,7 @@ export const createPaymentOrder = async (
   });
 
   return {
+    provider: 'razorpay',
     keyId,
     orderId: razorpayOrder.id,
     amount,
@@ -214,10 +276,11 @@ const finalizePaidPaymentAndActivate = async ({
     };
   }
 
+  const paymentProvider = paymentDoc.provider || 'razorpay';
   const subscription = await activateSubscriptionFromPayment(claimed.user, {
     plan: claimed.plan,
     billingCycle: claimed.billingCycle,
-    paymentProvider: 'razorpay',
+    paymentProvider,
     paymentReference: razorpayPaymentId,
     now,
   });
@@ -230,6 +293,7 @@ const finalizePaidPaymentAndActivate = async ({
     metadata: {
       orderId: claimed.razorpayOrderId,
       paymentId: razorpayPaymentId,
+      provider: paymentProvider,
       plan: claimed.plan,
       billingCycle: claimed.billingCycle,
       amount: claimed.amount,
@@ -247,7 +311,7 @@ const finalizePaidPaymentAndActivate = async ({
       plan: subscription.plan,
       billingCycle: subscription.billingCycle,
       status: subscription.status,
-      paymentProvider: 'razorpay',
+      paymentProvider,
       source,
     },
   });
@@ -257,6 +321,162 @@ const finalizePaidPaymentAndActivate = async ({
     payment: toPublicPayment(claimed),
     subscription,
   };
+};
+
+// Confirms a simulated Mock Billing payment using the exact same WebhookEvent deduplication
+// and finalizePaidPaymentAndActivate state-sync path as Razorpay webhooks.
+// Strictly rejected whenever active billing provider is 'razorpay' or order is non-mock.
+export const confirmMockPayment = async (
+  userId,
+  { orderId, outcome = 'success', reason = null, code = null } = {},
+  options = {}
+) => {
+  const activeProvider = resolveBillingProvider(options);
+  if (activeProvider !== 'mock') {
+    throw new ApiError(
+      403,
+      'Mock payment confirmation is disabled while Razorpay billing is active.',
+      'MOCK_BILLING_DISABLED'
+    );
+  }
+
+  const payment = await Payment.findOne({ razorpayOrderId: orderId, user: userId }).lean();
+  if (!payment) {
+    throw new ApiError(404, 'Payment order not found', 'PAYMENT_NOT_FOUND');
+  }
+
+  if (payment.provider !== 'mock') {
+    throw new ApiError(
+      403,
+      'Cannot mock-confirm a payment created by a real payment gateway.',
+      'MOCK_BILLING_DISABLED'
+    );
+  }
+
+  if (outcome === 'failed' || outcome === 'cancelled') {
+    const updated = await Payment.findOneAndUpdate(
+      {
+        _id: payment._id,
+        user: userId,
+        status: { $in: ['created', 'pending'] },
+      },
+      {
+        $set: {
+          status: outcome,
+          failureCode: code ? String(code).slice(0, 100) : outcome === 'failed' ? 'SIMULATED_FAILURE' : null,
+          failureReason: reason
+            ? String(reason).slice(0, 300)
+            : outcome === 'failed'
+              ? 'Simulated payment failure in Test Mode'
+              : 'Simulated checkout cancelled by user',
+        },
+      },
+      { returnDocument: 'after' }
+    ).lean();
+
+    const eventId = `mock_evt_${payment.razorpayOrderId}_${outcome}`;
+    try {
+      await WebhookEvent.create({
+        provider: 'mock',
+        eventId,
+        eventType: outcome === 'failed' ? 'payment.failed' : 'payment.cancelled',
+        orderId: payment.razorpayOrderId,
+        paymentId: null,
+        status: 'processed',
+        processedAt: new Date(),
+      });
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+    }
+
+    if (updated) {
+      await recordAuditLog({
+        actor: userId,
+        action: outcome === 'failed' ? 'payment.failed' : 'payment.cancelled',
+        resourceType: 'payment',
+        resourceId: updated._id.toString(),
+        status: outcome === 'failed' ? 'failure' : 'success',
+        metadata: {
+          provider: 'mock',
+          orderId: updated.razorpayOrderId,
+          plan: updated.plan,
+          billingCycle: updated.billingCycle,
+          code: updated.failureCode,
+          reason: updated.failureReason,
+          source: 'mock_webhook',
+        },
+      });
+    }
+
+    return {
+      alreadyProcessed: !updated,
+      provider: 'mock',
+      eventId,
+      payment: toPublicPayment(updated || payment),
+      subscription: null,
+    };
+  }
+
+  const mockPaymentId = `mock_pay_${payment.razorpayOrderId.replace(/^mock_order_/, '')}`;
+  const eventId = `mock_evt_${payment.razorpayOrderId}_captured`;
+
+  let webhookDoc = null;
+  let duplicateWebhook = false;
+  try {
+    webhookDoc = await WebhookEvent.create({
+      provider: 'mock',
+      eventId,
+      eventType: 'payment.captured',
+      orderId: payment.razorpayOrderId,
+      paymentId: mockPaymentId,
+      status: 'processing',
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      duplicateWebhook = true;
+    } else {
+      throw error;
+    }
+  }
+
+  if (duplicateWebhook) {
+    const fresh = await Payment.findById(payment._id).lean();
+    return {
+      alreadyProcessed: true,
+      provider: 'mock',
+      eventId,
+      payment: toPublicPayment(fresh || payment),
+      subscription: null,
+    };
+  }
+
+  try {
+    const result = await finalizePaidPaymentAndActivate({
+      paymentDoc: payment,
+      razorpayPaymentId: mockPaymentId,
+      signatureVerified: true,
+      source: 'webhook',
+    });
+
+    await WebhookEvent.updateOne(
+      { _id: webhookDoc._id },
+      { $set: { status: 'processed', processedAt: new Date() } }
+    );
+
+    return {
+      alreadyProcessed: result.alreadyProcessed,
+      provider: 'mock',
+      eventId,
+      payment: result.payment,
+      subscription: result.subscription,
+    };
+  } catch (error) {
+    await WebhookEvent.updateOne(
+      { _id: webhookDoc._id },
+      { $set: { status: 'failed', processedAt: new Date() } }
+    );
+    throw error;
+  }
 };
 
 // Verifies frontend Razorpay checkout callback signature strictly on the backend.
@@ -431,6 +651,96 @@ export const processRazorpayWebhook = async (
   }
 
   try {
+    // Handle subscription lifecycle events (charged / updated / cancelled / halted)
+    // using notes.userId / notes.plan when no Payment orderId is attached.
+    if (
+      eventType === 'subscription.charged' ||
+      eventType === 'subscription.updated' ||
+      eventType === 'subscription.cancelled' ||
+      eventType === 'subscription.halted'
+    ) {
+      const subEntity = payload?.payload?.subscription?.entity || null;
+      const notes = subEntity?.notes || {};
+      const userIdStr = notes.userId || null;
+
+      let targetUserId = null;
+      if (userIdStr && mongoose.isValidObjectId(userIdStr)) {
+        targetUserId = userIdStr;
+      } else if (orderId) {
+        const linkedPayment = await Payment.findOne({ razorpayOrderId: orderId }).lean();
+        targetUserId = linkedPayment?.user?.toString() || null;
+      }
+
+      if (!targetUserId) {
+        await WebhookEvent.updateOne(
+          { _id: webhookDoc._id },
+          { $set: { status: 'ignored', processedAt: new Date() } }
+        );
+        return { received: true, duplicate: false, status: 'ignored', eventType };
+      }
+
+      const subPlan = notes.plan;
+      const subCycle = BILLING_CYCLES.includes(notes.billingCycle)
+        ? notes.billingCycle
+        : 'monthly';
+
+      if (eventType === 'subscription.charged' || eventType === 'subscription.updated') {
+        if (isPaidPlanId(subPlan)) {
+          const updatedSub = await activateSubscriptionFromPayment(targetUserId, {
+            plan: subPlan,
+            billingCycle: subCycle,
+            paymentProvider: 'razorpay',
+            paymentReference: paymentId || subEntity?.id || null,
+          });
+          await recordAuditLog({
+            actor: targetUserId,
+            action: eventType === 'subscription.charged' ? 'subscription.charged' : 'subscription.updated',
+            resourceType: 'subscription',
+            resourceId: updatedSub.id,
+            metadata: { plan: subPlan, billingCycle: subCycle, source: 'webhook', eventType },
+          });
+        } else if (subPlan === 'free') {
+          const existingSub = await Subscription.findOneAndUpdate(
+            { user: targetUserId },
+            { $set: { plan: 'free', status: 'active', endDate: null, billingCycle: 'monthly' } },
+            { returnDocument: 'after' }
+          ).lean();
+          await applyPlanDowngradePolicies(targetUserId, 'free');
+          await recordAuditLog({
+            actor: targetUserId,
+            action: 'subscription.downgraded',
+            resourceType: 'subscription',
+            resourceId: existingSub?._id?.toString() || null,
+            metadata: { plan: 'free', source: 'webhook', eventType },
+          });
+        }
+      } else {
+        const nextStatus = eventType === 'subscription.halted' ? 'expired' : 'cancelled';
+        const existingSub = await Subscription.findOneAndUpdate(
+          { user: targetUserId },
+          { $set: { status: nextStatus } },
+          { returnDocument: 'after' }
+        ).lean();
+        if (nextStatus === 'expired') {
+          await applyPlanDowngradePolicies(targetUserId, 'free');
+        }
+        await recordAuditLog({
+          actor: targetUserId,
+          action: eventType === 'subscription.halted' ? 'subscription.halted' : 'subscription.cancelled',
+          resourceType: 'subscription',
+          resourceId: existingSub?._id?.toString() || null,
+          status: eventType === 'subscription.halted' ? 'failure' : 'success',
+          metadata: { status: nextStatus, source: 'webhook', eventType },
+        });
+      }
+
+      await WebhookEvent.updateOne(
+        { _id: webhookDoc._id },
+        { $set: { status: 'processed', processedAt: new Date() } }
+      );
+      return { received: true, duplicate: false, status: 'processed', eventType };
+    }
+
     if (!orderId) {
       await WebhookEvent.updateOne(
         { _id: webhookDoc._id },

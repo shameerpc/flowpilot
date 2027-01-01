@@ -3,8 +3,15 @@ import mongoose from 'mongoose';
 import Website from '../models/Website.js';
 import Subscription from '../models/Subscription.js';
 import AiSuggestion from '../models/AiSuggestion.js';
+import AuditRun from '../models/AuditRun.js';
+import {
+  isScheduleAllowedForPlan,
+  getShortestScheduleForPlan,
+  SCHEDULE_MINUTES,
+} from '../config/plans.js';
 import { checkWebsiteLimit, resolveEffectiveAccess } from './subscriptionService.js';
-import { normalizeAndValidateWebsiteUrl } from '../utils/urlSafety.js';
+import { normalizeAndValidateWebsiteUrl, checkUrlReachability } from '../utils/urlSafety.js';
+import { env } from '../config/env.js';
 import { ApiError } from '../utils/ApiError.js';
 import {
   createWebsiteSchema,
@@ -29,6 +36,18 @@ const assertValidObjectId = (id) => {
   }
 };
 
+const assertScheduleAllowed = (planId, schedule) => {
+  if (!isScheduleAllowedForPlan(planId, schedule)) {
+    const shortest = getShortestScheduleForPlan(planId);
+    throw new ApiError(
+      403,
+      `Schedule "${schedule}" is not available on the ${planId} plan (shortest allowed: ${shortest})`,
+      'SCHEDULE_NOT_ALLOWED_ON_PLAN',
+      { plan: planId, requestedSchedule: schedule, shortestAllowedSchedule: shortest }
+    );
+  }
+};
+
 const toPublicWebsite = (doc) => ({
   id: doc._id.toString(),
   user: doc.user.toString(),
@@ -37,7 +56,12 @@ const toPublicWebsite = (doc) => ({
   normalizedUrl: doc.normalizedUrl,
   status: doc.status,
   verificationStatus: doc.verificationStatus,
-  lastAuditAt: doc.lastAuditAt,
+  schedule: doc.schedule || 'daily',
+  nextAuditAt: doc.nextAuditAt ?? null,
+  isPausedByPlan: Boolean(doc.isPausedByPlan),
+  lastAuditAt: doc.lastAuditAt ?? null,
+  latestScore: doc.latestScore ?? null,
+  latestAuditRunId: doc.latestAuditRunId ? doc.latestAuditRunId.toString() : null,
   createdAt: doc.createdAt,
   updatedAt: doc.updatedAt,
 });
@@ -92,9 +116,9 @@ const releaseWebsiteCreationLock = async (userId, token) => {
   }
 };
 
-// SSRF + normalization run BEFORE acquiring the creation lock so network DNS latency
-// never holds a user's lock. Only backend-provided options.lookup may override DNS
-// resolution (used by server-side callers/tests, never from HTTP req data).
+// SSRF + normalization + optional live HTTP reachability run BEFORE acquiring the lock
+// so network latency never holds a user's lock. Only backend-provided options.lookup /
+// options.reachabilityCheck may override network calls (for tests, never from HTTP req data).
 export const createWebsiteForUser = async (userId, data, options = {}) => {
   const parsed = createWebsiteSchema.safeParse(data);
   if (!parsed.success) {
@@ -106,14 +130,15 @@ export const createWebsiteForUser = async (userId, data, options = {}) => {
     );
   }
 
-  const { name, url: rawUrl, status } = parsed.data;
+  const { name, url: rawUrl, status, schedule: requestedSchedule } = parsed.data;
+  const schedule = requestedSchedule || 'daily';
 
-  // 1. Validate and normalize URL + SSRF/DNS checks (no crawling or HTTP requests).
+  // 1. Validate and normalize URL + SSRF/DNS checks.
   const { url, normalizedUrl } = await normalizeAndValidateWebsiteUrl(rawUrl, {
     lookup: options.lookup,
   });
 
-  // Fast-path duplicate check before lock/limit work. Duplicate URLs return 409
+  // Fast-path duplicate check before reachability/lock/limit work. Duplicate URLs return 409
   // even when the account is already at its plan website limit.
   const existingDuplicate = await Website.exists({ user: userId, normalizedUrl });
   if (existingDuplicate) {
@@ -124,12 +149,28 @@ export const createWebsiteForUser = async (userId, data, options = {}) => {
     );
   }
 
-  // 2. Ensure the user's Subscription document exists before using it as lock store.
-  await resolveEffectiveAccess(userId);
+  // 2. Ensure the user's Subscription document exists and validate requested schedule.
+  const { planId } = await resolveEffectiveAccess(userId);
+  if (requestedSchedule) {
+    assertScheduleAllowed(planId, schedule);
+  }
+
+  // 3. Live HTTP reachability check before saving (enabled by default in dev/prod).
+  const shouldVerifyReachability =
+    options.verifyReachability !== undefined
+      ? Boolean(options.verifyReachability)
+      : env.verifyUrlReachability;
+  if (shouldVerifyReachability) {
+    const reachabilityFn = options.reachabilityCheck || checkUrlReachability;
+    await reachabilityFn(normalizedUrl, {
+      lookup: options.lookup,
+      httpClient: options.httpClient,
+    });
+  }
 
   const lockToken = await acquireWebsiteCreationLock(userId);
   try {
-    // 3. Re-check duplicates and plan limit INSIDE the per-user lock so concurrent
+    // 4. Re-check duplicates and plan limit INSIDE the per-user lock so concurrent
     // requests are serialized. Plan limits come from subscriptionService only.
     const duplicateInLock = await Website.exists({ user: userId, normalizedUrl });
     if (duplicateInLock) {
@@ -145,7 +186,7 @@ export const createWebsiteForUser = async (userId, data, options = {}) => {
       async () => Website.countDocuments({ user: userId })
     );
 
-    // 4. Insert with user strictly from authenticated context. Unique compound index
+    // 5. Insert with user strictly from authenticated context. Unique compound index
     // (user, normalizedUrl) provides a second layer of duplicate protection.
     const website = await Website.create({
       user: userId,
@@ -153,6 +194,9 @@ export const createWebsiteForUser = async (userId, data, options = {}) => {
       url,
       normalizedUrl,
       status,
+      schedule,
+      nextAuditAt: new Date(),
+      isPausedByPlan: false,
       verificationStatus: 'pending',
       lastAuditAt: null,
     });
@@ -211,11 +255,32 @@ export const updateWebsiteForUser = async (userId, websiteId, data, options = {}
   if (parsed.data.name !== undefined) updates.name = parsed.data.name;
   if (parsed.data.status !== undefined) updates.status = parsed.data.status;
 
+  if (parsed.data.schedule !== undefined) {
+    const { planId } = await resolveEffectiveAccess(userId);
+    assertScheduleAllowed(planId, parsed.data.schedule);
+    if (parsed.data.schedule !== existing.schedule) {
+      updates.schedule = parsed.data.schedule;
+      const minutes = SCHEDULE_MINUTES[parsed.data.schedule] || 1440;
+      updates.nextAuditAt = new Date(Date.now() + minutes * 60_000);
+    }
+  }
+
   if (parsed.data.url !== undefined) {
     const { url, normalizedUrl } = await normalizeAndValidateWebsiteUrl(parsed.data.url, {
       lookup: options.lookup,
     });
     if (normalizedUrl !== existing.normalizedUrl) {
+      const shouldVerifyReachability =
+        options.verifyReachability !== undefined
+          ? Boolean(options.verifyReachability)
+          : env.verifyUrlReachability;
+      if (shouldVerifyReachability) {
+        const reachabilityFn = options.reachabilityCheck || checkUrlReachability;
+        await reachabilityFn(normalizedUrl, {
+          lookup: options.lookup,
+          httpClient: options.httpClient,
+        });
+      }
       updates.url = url;
       updates.normalizedUrl = normalizedUrl;
       // A changed URL must go through verification again.
@@ -259,8 +324,11 @@ export const deleteWebsiteForUser = async (userId, websiteId) => {
     throw new ApiError(404, 'Website not found', 'WEBSITE_NOT_FOUND');
   }
 
-  // Clean up associated AI suggestion history so orphaned records do not accumulate.
-  await AiSuggestion.deleteMany({ website: deleted._id, user: userId });
+  // Clean up associated AI suggestion history and audit runs so orphans do not accumulate.
+  await Promise.all([
+    AiSuggestion.deleteMany({ website: deleted._id, user: userId }),
+    AuditRun.deleteMany({ website: deleted._id, user: userId }),
+  ]);
 
   return toPublicWebsite(deleted);
 };

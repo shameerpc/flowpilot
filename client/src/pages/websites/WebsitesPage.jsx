@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Globe, RefreshCw, Search, Pencil, Trash2, ExternalLink, Sparkles } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Plus, Globe, RefreshCw, Search, Pencil, Trash2, ExternalLink, Sparkles, ArrowRight } from 'lucide-react';
 import toast from 'react-hot-toast';
 import PageHeader from '../../components/common/PageHeader';
 import LoadingSpinner from '../../components/common/LoadingSpinner';
@@ -14,6 +15,7 @@ import Alert from '../../components/ui/Alert';
 import EmptyState from '../../components/ui/EmptyState';
 import { Card } from '../../components/ui/Card';
 import { websiteService } from '../../services/websiteService';
+import { subscriptionService } from '../../services/subscriptionService';
 import {
   formatDateShort,
   getApiErrorCode,
@@ -27,20 +29,35 @@ function normalizeWebsitesResponse(response) {
   return Array.isArray(websites) ? websites : [];
 }
 
+const SCHEDULE_LABELS = {
+  daily: 'Daily',
+  hourly: 'Hourly',
+  every_15m: '15 min',
+};
+
 function mapServerFieldErrors(error) {
   const code = getApiErrorCode(error);
   const details = getApiErrorDetails(error);
   const fieldErrors = getApiFieldErrors(error);
 
+  if (code === 'SCHEDULE_NOT_ALLOWED_ON_PLAN' && !fieldErrors.schedule) {
+    return {
+      ...fieldErrors,
+      schedule: getApiErrorMessage(error, 'This audit schedule is not included in your current plan.'),
+    };
+  }
+
   // Map known URL-specific backend codes to the URL field when field-level details are absent.
   if (
-    ['INVALID_URL', 'URL_NOT_ALLOWED', 'URL_DNS_UNRESOLVABLE', 'WEBSITE_EXISTS'].includes(code) &&
+    ['INVALID_URL', 'URL_NOT_ALLOWED', 'URL_DNS_UNRESOLVABLE', 'URL_UNREACHABLE', 'WEBSITE_EXISTS'].includes(code) &&
     !fieldErrors.url
   ) {
     const fallback =
       code === 'WEBSITE_EXISTS'
         ? 'This website is already in your account.'
-        : 'Please enter a valid public website URL.';
+        : code === 'URL_UNREACHABLE'
+          ? 'This website could not be reached. Please verify the URL is live.'
+          : 'Please enter a valid public website URL.';
     return { ...fieldErrors, url: getApiErrorMessage(error, fallback) };
   }
 
@@ -63,10 +80,18 @@ function getFriendlyError(error, fallback) {
   if (code === 'WEBSITE_LIMIT_EXCEEDED') {
     const max = details?.maxWebsites;
     const plan = details?.plan;
-    if (max && plan) {
-      return `Website limit reached (${max} on the ${plan} plan). Remove an existing website to add another.`;
+    if (Number.isFinite(max) && plan) {
+      return `Website limit reached (${max} on the ${plan} plan). Upgrade or remove an existing website to add another.`;
     }
     return getApiErrorMessage(error, 'Your plan website limit has been reached.');
+  }
+
+  if (code === 'SCHEDULE_NOT_ALLOWED_ON_PLAN') {
+    return getApiErrorMessage(error, 'This audit schedule requires a higher plan.');
+  }
+
+  if (code === 'URL_UNREACHABLE' || code === 'URL_DNS_UNRESOLVABLE') {
+    return getApiErrorMessage(error, 'This domain is unreachable or could not be resolved.');
   }
 
   if (code === 'WEBSITE_EXISTS') {
@@ -91,9 +116,12 @@ function urlsEquivalent(a, b) {
 
 export default function WebsitesPage() {
   const [websites, setWebsites] = useState([]);
+  const [currentPlan, setCurrentPlan] = useState('free');
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadError, setLoadError] = useState(null);
+  const [toggleError, setToggleError] = useState(null);
+  const [togglingIds, setTogglingIds] = useState({});
   const [search, setSearch] = useState('');
 
   const [formOpen, setFormOpen] = useState(false);
@@ -118,14 +146,24 @@ export default function WebsitesPage() {
     setLoadError(null);
 
     try {
-      const response = await websiteService.list();
+      const [sitesResult, subResult] = await Promise.allSettled([
+        websiteService.list(),
+        subscriptionService.getCurrent(),
+      ]);
       if (requestId !== loadRequestRef.current) return;
-      setWebsites(normalizeWebsitesResponse(response));
-    } catch (error) {
-      if (requestId !== loadRequestRef.current) return;
-      const message = getFriendlyError(error, 'Unable to load websites.');
-      setLoadError(message);
-      if (silent) toast.error(message);
+
+      if (subResult.status === 'fulfilled') {
+        const sub = subResult.value?.data?.subscription;
+        setCurrentPlan(sub?.effectivePlan || sub?.plan || 'free');
+      }
+
+      if (sitesResult.status === 'fulfilled') {
+        setWebsites(normalizeWebsitesResponse(sitesResult.value));
+      } else {
+        const message = getFriendlyError(sitesResult.reason, 'Unable to load websites.');
+        setLoadError(message);
+        if (silent) toast.error(message);
+      }
     } finally {
       if (requestId === loadRequestRef.current) {
         setIsLoading(false);
@@ -208,6 +246,9 @@ export default function WebsitesPage() {
         if (payload.name !== baseline.name) changes.name = payload.name;
         if (!urlsEquivalent(payload.url, baseline.normalizedUrl || baseline.url)) changes.url = payload.url;
         if (payload.status !== baseline.status) changes.status = payload.status;
+        if (payload.schedule && payload.schedule !== (baseline.schedule || 'daily')) {
+          changes.schedule = payload.schedule;
+        }
 
         if (Object.keys(changes).length === 0) {
           toast.success('No changes to save.');
@@ -295,6 +336,42 @@ export default function WebsitesPage() {
     }
   };
 
+  const handleToggleStatus = async (site) => {
+    if (!site?.id || togglingIds[site.id] || site.isPausedByPlan) return;
+    const prevStatus = site.status;
+    const nextStatus = prevStatus === 'active' ? 'inactive' : 'active';
+    setToggleError(null);
+    setTogglingIds((prev) => ({ ...prev, [site.id]: true }));
+
+    // Optimistic update.
+    setWebsites((prev) =>
+      prev.map((item) => (item.id === site.id ? { ...item, status: nextStatus } : item))
+    );
+
+    try {
+      const response = await websiteService.update(site.id, { status: nextStatus });
+      const updated = response?.data?.website;
+      if (updated?.id) {
+        setWebsites((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      }
+      toast.success(`“${site.name}” set to ${nextStatus}.`);
+    } catch (error) {
+      // Roll back optimistic change.
+      setWebsites((prev) =>
+        prev.map((item) => (item.id === site.id ? { ...item, status: prevStatus } : item))
+      );
+      const message = getFriendlyError(error, 'Unable to update website status.');
+      setToggleError(message);
+      toast.error(message);
+    } finally {
+      setTogglingIds((prev) => {
+        const next = { ...prev };
+        delete next[site.id];
+        return next;
+      });
+    }
+  };
+
   const websiteCountLabel = useMemo(() => {
     const count = websites.length;
     return `${count} website${count === 1 ? '' : 's'}`;
@@ -322,6 +399,12 @@ export default function WebsitesPage() {
           </>
         }
       />
+
+      {toggleError ? (
+        <Alert tone="error" title="Could not update status">
+          {toggleError}
+        </Alert>
+      ) : null}
 
       <Card className="overflow-hidden">
         <div className="flex flex-col gap-3 border-b border-gray-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
@@ -392,13 +475,13 @@ export default function WebsitesPage() {
                     Status
                   </th>
                   <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
-                    Verification
+                    Schedule
+                  </th>
+                  <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
+                    Score
                   </th>
                   <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
                     Last audit
-                  </th>
-                  <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
-                    Added
                   </th>
                   <th scope="col" className="px-5 py-3 text-right text-xs font-medium text-gray-500">
                     Actions
@@ -406,68 +489,129 @@ export default function WebsitesPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 bg-white">
-                {filteredWebsites.map((site) => (
-                  <tr key={site.id} className="hover:bg-gray-50/70">
-                    <td className="px-5 py-3.5">
-                      <div className="min-w-0 max-w-[340px]">
-                        <p className="truncate text-sm font-medium text-gray-900">{site.name}</p>
-                        <a
-                          href={site.url}
-                          target="_blank"
-                          rel="noreferrer noopener"
-                          className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate text-xs text-gray-500 hover:text-brand-700"
-                          title={site.url}
-                        >
-                          <span className="truncate">{site.url}</span>
-                          <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        </a>
-                      </div>
-                    </td>
-                    <td className="px-5 py-3.5 whitespace-nowrap">
-                      <StatusBadge value={site.status} tone={toneForWebsiteStatus(site.status)} />
-                    </td>
-                    <td className="px-5 py-3.5 whitespace-nowrap">
-                      <StatusBadge value={site.verificationStatus} tone={toneForVerificationStatus(site.verificationStatus)} />
-                    </td>
-                    <td className="px-5 py-3.5 whitespace-nowrap text-sm text-gray-600">
-                      {site.lastAuditAt ? formatDateShort(site.lastAuditAt) : <span className="text-gray-400">—</span>}
-                    </td>
-                    <td className="px-5 py-3.5 whitespace-nowrap text-sm text-gray-600">
-                      {formatDateShort(site.createdAt)}
-                    </td>
-                    <td className="px-5 py-3.5 whitespace-nowrap text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setAiTarget(site)}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-brand-700 transition-colors hover:border-brand-200 hover:bg-brand-50 hover:text-brand-800"
-                          aria-label={`AI suggestions for ${site.name}`}
-                        >
-                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                          AI
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openEdit(site)}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50 hover:text-gray-900"
-                          aria-label={`Edit ${site.name}`}
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(site)}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700"
-                          aria-label={`Delete ${site.name}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {filteredWebsites.map((site) => {
+                  const isToggling = Boolean(togglingIds[site.id]);
+                  const isActive = site.status === 'active';
+                  return (
+                    <tr key={site.id} className="hover:bg-gray-50/70">
+                      <td className="px-5 py-3.5">
+                        <div className="min-w-0 max-w-[320px]">
+                          <Link
+                            to={`/websites/${site.id}`}
+                            className="block truncate text-sm font-medium text-gray-900 hover:text-brand-700"
+                          >
+                            {site.name}
+                          </Link>
+                          <a
+                            href={site.url}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate text-xs text-gray-500 hover:text-brand-700"
+                            title={site.url}
+                          >
+                            <span className="truncate">{site.url}</span>
+                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          </a>
+                          <div className="mt-1">
+                            <StatusBadge
+                              value={site.verificationStatus}
+                              tone={toneForVerificationStatus(site.verificationStatus)}
+                            />
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap">
+                        <div className="flex flex-col items-start gap-1.5">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={isActive}
+                              aria-label={`Toggle ${site.name} active status`}
+                              disabled={isToggling || site.isPausedByPlan}
+                              onClick={() => handleToggleStatus(site)}
+                              title={
+                                site.isPausedByPlan
+                                  ? 'Paused by plan limit. Upgrade to reactivate.'
+                                  : isActive
+                                    ? 'Click to pause'
+                                    : 'Click to activate'
+                              }
+                              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-brand-600/30 ${
+                                isActive ? 'bg-brand-600' : 'bg-gray-300'
+                              } ${isToggling || site.isPausedByPlan ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+                            >
+                              <span
+                                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                                  isActive ? 'translate-x-4' : 'translate-x-0'
+                                }`}
+                              />
+                            </button>
+                            <StatusBadge value={site.status} tone={toneForWebsiteStatus(site.status)} />
+                          </div>
+                          {site.isPausedByPlan ? <StatusBadge tone="amber" label="Paused by plan" /> : null}
+                        </div>
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap">
+                        <StatusBadge
+                          tone="slate"
+                          label={SCHEDULE_LABELS[site.schedule] || 'Daily'}
+                        />
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap text-sm font-medium tabular-nums text-gray-900">
+                        {Number.isFinite(site.latestScore) ? (
+                          <Link to={`/websites/${site.id}`} className="hover:text-brand-700">
+                            {site.latestScore}/100
+                          </Link>
+                        ) : (
+                          <span className="text-gray-400">—</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap text-sm text-gray-600">
+                        {site.lastAuditAt ? formatDateShort(site.lastAuditAt) : <span className="text-gray-400">—</span>}
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Link
+                            to={`/websites/${site.id}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50 hover:text-gray-900"
+                            aria-label={`View audit details for ${site.name}`}
+                          >
+                            Details
+                            <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                          </Link>
+                          <button
+                            type="button"
+                            onClick={() => setAiTarget(site)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-brand-700 transition-colors hover:border-brand-200 hover:bg-brand-50 hover:text-brand-800"
+                            aria-label={`AI suggestions for ${site.name}`}
+                          >
+                            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                            AI
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEdit(site)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50 hover:text-gray-900"
+                            aria-label={`Edit ${site.name}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(site)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+                            aria-label={`Delete ${site.name}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            Delete
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -488,6 +632,7 @@ export default function WebsitesPage() {
         isOpen={formOpen}
         mode={formMode}
         initialWebsite={activeWebsite}
+        currentPlan={currentPlan}
         isSubmitting={isSubmitting}
         serverFieldErrors={formServerErrors}
         onClose={closeForm}

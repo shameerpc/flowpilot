@@ -63,6 +63,9 @@ export default function RecentWebsitesCard({ websites, isLoading }) {
                   Verification
                 </th>
                 <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
+                  Score
+                </th>
+                <th scope="col" className="px-5 py-3 text-left text-xs font-medium text-gray-500">
                   Last audit
                 </th>
               </tr>
@@ -72,7 +75,12 @@ export default function RecentWebsitesCard({ websites, isLoading }) {
                 <tr key={site.id} className="hover:bg-gray-50/70">
                   <td className="px-5 py-3.5">
                     <div className="min-w-0 max-w-[320px]">
-                      <p className="truncate text-sm font-medium text-gray-900">{site.name}</p>
+                      <Link
+                        to={`/websites/${site.id}`}
+                        className="block truncate text-sm font-medium text-gray-900 hover:text-brand-700"
+                      >
+                        {site.name}
+                      </Link>
                       <a
                         href={site.url}
                         target="_blank"
@@ -86,13 +94,25 @@ export default function RecentWebsitesCard({ websites, isLoading }) {
                     </div>
                   </td>
                   <td className="px-5 py-3.5 whitespace-nowrap">
-                    <StatusBadge value={site.status} tone={toneForWebsiteStatus(site.status)} />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusBadge value={site.status} tone={toneForWebsiteStatus(site.status)} />
+                      {site.isPausedByPlan ? <StatusBadge tone="amber" label="Paused by plan" /> : null}
+                    </div>
                   </td>
                   <td className="px-5 py-3.5 whitespace-nowrap">
                     <StatusBadge
                       value={site.verificationStatus}
                       tone={toneForVerificationStatus(site.verificationStatus)}
                     />
+                  </td>
+                  <td className="px-5 py-3.5 whitespace-nowrap text-sm tabular-nums font-medium text-gray-900">
+                    {Number.isFinite(site.latestScore) ? (
+                      <Link to={`/websites/${site.id}`} className="hover:text-brand-700">
+                        {site.latestScore}/100
+                      </Link>
+                    ) : (
+                      <span className="text-gray-400">—</span>
+                    )}
                   </td>
                   <td className="px-5 py-3.5 whitespace-nowrap text-sm text-gray-600">
                     {site.lastAuditAt ? formatDateShort(site.lastAuditAt) : <span className="text-gray-400">—</span>}

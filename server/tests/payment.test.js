@@ -33,6 +33,7 @@ const {
   computePaymentSignature,
   computeWebhookSignature,
   createPaymentOrder,
+  confirmMockPayment,
   verifyAndActivatePayment,
   processRazorpayWebhook,
 } = await import('../src/services/paymentService.js');
@@ -410,5 +411,95 @@ describe('Razorpay payment and webhook APIs', { concurrency: false }, () => {
       .set('Cookie', cookieHeader)
       .expect(200);
     assert.equal(histRes.body.data.payments.length, 3);
+  });
+
+  it('Supports Mock Billing Provider orders, idempotent activation with WebhookEvent, fail/cancel, and Razorpay-mode guard', async () => {
+    const { user } = await registerAndLogin();
+
+    // 1. Mock order creation (no external HTTP call, authoritative server-side pricing)
+    const mockOrder = await createPaymentOrder(
+      user.id,
+      { plan: 'pro', billingCycle: 'yearly' },
+      { provider: 'mock' }
+    );
+    assert.equal(mockOrder.provider, 'mock');
+    assert.equal(mockOrder.keyId, null);
+    assert.match(mockOrder.orderId, /^mock_order_/);
+    assert.equal(mockOrder.amount, PLANS.pro.pricing.yearly);
+    assert.equal(mockOrder.payment.provider, 'mock');
+    assert.equal(mockOrder.payment.status, 'created');
+
+    // 2. Guard rejects mock confirm when active provider is Razorpay
+    await assert.rejects(
+      () => confirmMockPayment(user.id, { orderId: mockOrder.orderId, outcome: 'success' }, { provider: 'razorpay' }),
+      (err) => err.statusCode === 403 && err.code === 'MOCK_BILLING_DISABLED'
+    );
+
+    // 3. Guard rejects mock confirm for a real Razorpay order even in mock mode
+    const realOrder = await createPaymentOrder(
+      user.id,
+      { plan: 'business', billingCycle: 'monthly' },
+      { provider: 'razorpay', httpClient: makeMockRazorpayHttp() }
+    );
+    assert.equal(realOrder.provider, 'razorpay');
+    await assert.rejects(
+      () => confirmMockPayment(user.id, { orderId: realOrder.orderId, outcome: 'success' }, { provider: 'mock' }),
+      (err) => err.statusCode === 403 && err.code === 'MOCK_BILLING_DISABLED'
+    );
+
+    // 4. Mock success creates WebhookEvent, marks paid, activates subscription
+    const confirm1 = await confirmMockPayment(
+      user.id,
+      { orderId: mockOrder.orderId, outcome: 'success' },
+      { provider: 'mock' }
+    );
+    assert.equal(confirm1.alreadyProcessed, false);
+    assert.equal(confirm1.payment.status, 'paid');
+    assert.equal(confirm1.subscription.plan, 'pro');
+    assert.equal(confirm1.subscription.billingCycle, 'yearly');
+    assert.equal(confirm1.subscription.paymentProvider, 'mock');
+    const firstEndMs = new Date(confirm1.subscription.endDate).getTime();
+
+    const webhookEvent = await WebhookEvent.findOne({ eventId: confirm1.eventId }).lean();
+    assert.equal(webhookEvent.provider, 'mock');
+    assert.equal(webhookEvent.eventType, 'payment.captured');
+    assert.equal(webhookEvent.status, 'processed');
+
+    // 5. Repeat confirm is strictly idempotent (does not extend endDate again)
+    const confirm2 = await confirmMockPayment(
+      user.id,
+      { orderId: mockOrder.orderId, outcome: 'success' },
+      { provider: 'mock' }
+    );
+    assert.equal(confirm2.alreadyProcessed, true);
+    const subAfterRepeat = await Subscription.findOne({ user: user.id }).lean();
+    assert.equal(new Date(subAfterRepeat.endDate).getTime(), firstEndMs);
+
+    // 6. Mock failure & cancel outcomes record WebhookEvent and never downgrade paid orders
+    const failOrder = await createPaymentOrder(
+      user.id,
+      { plan: 'business', billingCycle: 'monthly' },
+      { provider: 'mock' }
+    );
+    const failRes = await confirmMockPayment(
+      user.id,
+      { orderId: failOrder.orderId, outcome: 'failed' },
+      { provider: 'mock' }
+    );
+    assert.equal(failRes.payment.status, 'failed');
+    assert.equal((await WebhookEvent.findOne({ eventId: failRes.eventId })).eventType, 'payment.failed');
+
+    const cancelOrder = await createPaymentOrder(
+      user.id,
+      { plan: 'business', billingCycle: 'monthly' },
+      { provider: 'mock' }
+    );
+    const cancelRes = await confirmMockPayment(
+      user.id,
+      { orderId: cancelOrder.orderId, outcome: 'cancelled' },
+      { provider: 'mock' }
+    );
+    assert.equal(cancelRes.payment.status, 'cancelled');
+    assert.equal((await WebhookEvent.findOne({ eventId: cancelRes.eventId })).eventType, 'payment.cancelled');
   });
 });

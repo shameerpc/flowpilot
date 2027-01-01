@@ -1,19 +1,24 @@
 import StatusBadge from '../common/StatusBadge';
 
-export default function UsageBar({ label, used, limit, helper, icon: Icon }) {
+export default function UsageBar({ label, used, limit, unlimited = false, helper, icon: Icon }) {
   const hasUsage = Number.isFinite(used) && used >= 0;
-  const hasLimit = Number.isFinite(limit) && limit > 0;
+  const isUnlimited = unlimited || limit === null;
+  const hasLimit = !isUnlimited && Number.isFinite(limit) && limit > 0;
   const percent = hasUsage && hasLimit ? Math.min(100, Math.max(0, Math.round((used / limit) * 100))) : 0;
   const atLimit = hasUsage && hasLimit && used >= limit;
   const nearLimit = !atLimit && percent >= 80;
 
-  const barColor = !hasUsage || !hasLimit
+  const barColor = !hasUsage
     ? 'bg-gray-300'
-    : atLimit
-      ? 'bg-red-600'
-      : nearLimit
-        ? 'bg-amber-500'
-        : 'bg-brand-600';
+    : isUnlimited
+      ? 'bg-brand-600'
+      : !hasLimit
+        ? 'bg-gray-300'
+        : atLimit
+          ? 'bg-red-600'
+          : nearLimit
+            ? 'bg-amber-500'
+            : 'bg-brand-600';
 
   return (
     <div>
@@ -26,7 +31,7 @@ export default function UsageBar({ label, used, limit, helper, icon: Icon }) {
           <span className="text-sm tabular-nums text-gray-600">
             <span className="font-semibold text-gray-900">{hasUsage ? used : '—'}</span>
             <span className="text-gray-400"> / </span>
-            {Number.isFinite(limit) ? limit : '—'}
+            {isUnlimited ? 'Unlimited' : Number.isFinite(limit) ? limit : '—'}
           </span>
           {!hasUsage ? (
             <StatusBadge tone="slate" label="Unavailable" />
@@ -43,7 +48,10 @@ export default function UsageBar({ label, used, limit, helper, icon: Icon }) {
         aria-valuemax={hasUsage && hasLimit ? limit : undefined}
         aria-valuenow={hasUsage && hasLimit ? Math.min(used, limit) : undefined}
       >
-        <div className={`h-full rounded-full transition-all ${barColor}`} style={{ width: `${percent}%` }} />
+        <div
+          className={`h-full rounded-full transition-all ${barColor}`}
+          style={{ width: isUnlimited && hasUsage ? '100%' : `${percent}%` }}
+        />
       </div>
       {helper ? <p className="mt-2 text-xs text-gray-500">{helper}</p> : null}
     </div>

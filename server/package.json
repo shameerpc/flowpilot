@@ -10,7 +10,8 @@
   "scripts": {
     "dev": "nodemon server.js",
     "start": "node server.js",
-    "test": "node --test"
+    "seed": "node scripts/seedDemo.js",
+    "test": "node --test --test-concurrency=1"
   },
   "keywords": [
     "flowpilot",

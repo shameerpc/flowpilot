@@ -80,10 +80,13 @@ export default function SubscriptionCard({ subscription, plans, websiteCount, is
               label="Websites"
               used={websiteCount}
               limit={maxWebsites}
+              unlimited={maxWebsites === null}
               helper={
-                typeof maxWebsites === 'number'
-                  ? `Up to ${maxWebsites} website${maxWebsites === 1 ? '' : 's'} on this plan.`
-                  : undefined
+                maxWebsites === null
+                  ? 'Unlimited websites on this plan.'
+                  : typeof maxWebsites === 'number'
+                    ? `Up to ${maxWebsites} website${maxWebsites === 1 ? '' : 's'} on this plan.`
+                    : undefined
               }
             />
             <UsageBar

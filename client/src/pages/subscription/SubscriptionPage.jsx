@@ -5,6 +5,7 @@ import PageHeader from '../../components/common/PageHeader';
 import LoadingSpinner from '../../components/common/LoadingSpinner';
 import ErrorState from '../../components/common/ErrorState';
 import StatusBadge from '../../components/common/StatusBadge';
+import Modal from '../../components/common/Modal';
 import { toneForSubscriptionStatus } from '../../utils/statusTone';
 import Button from '../../components/ui/Button';
 import Alert from '../../components/ui/Alert';
@@ -45,6 +46,25 @@ function formatInrFromPaise(amountPaise) {
   return `₹${rupees.toLocaleString('en-IN', { maximumFractionDigits: rupees % 1 === 0 ? 0 : 2 })}`;
 }
 
+const PLAN_RANK = { free: 0, pro: 1, business: 2 };
+
+function formatScheduleLabel(minutes) {
+  if (minutes === 15) return 'Every 15 min';
+  if (minutes === 60) return 'Hourly';
+  return 'Daily';
+}
+
+function getPlanEntitlements(plan) {
+  const maxLabel = plan.maxWebsites === null ? 'Unlimited websites' : `${plan.maxWebsites} website${plan.maxWebsites === 1 ? '' : 's'}`;
+  const scheduleLabel = `${formatScheduleLabel(plan.shortestScheduleMinutes)} audit schedule`;
+  const aiLabel = plan.aiSuggestions
+    ? plan.queuePriority >= 3
+      ? 'AI suggestions + Priority queue'
+      : 'AI suggestions included'
+    : 'No AI suggestions (audit report only)';
+  return [maxLabel, scheduleLabel, aiLabel];
+}
+
 function toneForPaymentStatus(status) {
   if (status === 'paid') return 'green';
   if (status === 'pending' || status === 'created') return 'amber';
@@ -75,6 +95,7 @@ export default function SubscriptionPage() {
   const [subscription, setSubscription] = useState(null);
   const [plans, setPlans] = useState([]);
   const [payments, setPayments] = useState([]);
+  const [paymentsError, setPaymentsError] = useState(null);
   const [websiteCount, setWebsiteCount] = useState(null);
   const [billingCycle, setBillingCycle] = useState('monthly');
 
@@ -83,16 +104,20 @@ export default function SubscriptionPage() {
   const [error, setError] = useState(null);
 
   const [processingPlan, setProcessingPlan] = useState(null);
+  const [mockOrder, setMockOrder] = useState(null);
+  const [mockActionBusy, setMockActionBusy] = useState(null); // 'success' | 'failed' | 'cancelled' | null
+  const [downgradeConfirmPlan, setDowngradeConfirmPlan] = useState(null);
   const [paymentFeedback, setPaymentFeedback] = useState(null); // { tone, title, message }
 
   const loadRequestRef = useRef(0);
   const didInitialLoadRef = useRef(false);
 
-  const load = useCallback(async ({ silent = false } = {}) => {
+  const load = useCallback(async ({ silent = false, notify = true } = {}) => {
     const requestId = ++loadRequestRef.current;
     if (silent) setIsRefreshing(true);
     else setIsLoading(true);
     setError(null);
+    setPaymentsError(null);
 
     const [subResult, plansResult, websitesResult, paymentsResult] = await Promise.allSettled([
       subscriptionService.getCurrent(),
@@ -127,11 +152,14 @@ export default function SubscriptionPage() {
 
     if (paymentsResult.status === 'fulfilled') {
       setPayments(normalizePayments(paymentsResult.value));
+      setPaymentsError(null);
+    } else {
+      setPaymentsError(getApiErrorMessage(paymentsResult.reason, 'Unable to load payment history.'));
     }
 
     if (nextErrors.length > 0) {
-      if (silent || subResult.status === 'fulfilled') toast.error(nextErrors[0]);
-    } else if (silent) {
+      if (notify && (silent || subResult.status === 'fulfilled')) toast.error(nextErrors[0]);
+    } else if (silent && notify) {
       toast.success('Subscription refreshed.');
     }
 
@@ -151,6 +179,24 @@ export default function SubscriptionPage() {
     setPaymentFeedback(null);
 
     try {
+      const orderResponse = await paymentService.createOrder({
+        plan: plan.id,
+        billingCycle,
+      });
+      const orderData = orderResponse?.data;
+
+      // Simulated Mock Billing Provider: skip external Razorpay script completely.
+      if (orderData?.provider === 'mock') {
+        if (!orderData?.orderId) {
+          throw new Error('Simulated payment order configuration is incomplete.');
+        }
+        setMockOrder({
+          ...orderData,
+          planName: plan.name,
+        });
+        return;
+      }
+
       const scriptLoaded = await loadRazorpayCheckoutScript();
       if (!scriptLoaded || !window.Razorpay) {
         const msg = 'Unable to load Razorpay Checkout. Check your connection and try again.';
@@ -160,15 +206,27 @@ export default function SubscriptionPage() {
         return;
       }
 
-      const orderResponse = await paymentService.createOrder({
-        plan: plan.id,
-        billingCycle,
-      });
-      const orderData = orderResponse?.data;
-      const publicKey = import.meta.env.VITE_RAZORPAY_KEY_ID || orderData?.keyId;
+      const backendKey = typeof orderData?.keyId === 'string' ? orderData.keyId.trim() : '';
+      const envKey =
+        typeof import.meta.env.VITE_RAZORPAY_KEY_ID === 'string'
+          ? import.meta.env.VITE_RAZORPAY_KEY_ID.trim()
+          : '';
+
+      if (backendKey && envKey && backendKey !== envKey) {
+        console.warn(
+          '[razorpay] VITE_RAZORPAY_KEY_ID does not match backend order keyId; using backend keyId so checkout matches order_id.'
+        );
+      }
+
+      // Always prefer the backend key paired with the newly created order_id.
+      const publicKey = backendKey || envKey;
 
       if (!orderData?.orderId || !publicKey) {
         throw new Error('Payment order configuration is incomplete.');
+      }
+
+      if (!publicKey.startsWith('rzp_test_')) {
+        throw new Error('Only Razorpay Test Mode keys (rzp_test_*) are permitted right now.');
       }
 
       const options = {
@@ -195,15 +253,19 @@ export default function SubscriptionPage() {
               : `${plan.name} (${billingCycle}) subscription activated.`;
             setPaymentFeedback({ tone: 'success', title: 'Payment verified', message: msg });
             toast.success(msg);
-            await Promise.allSettled([load({ silent: true }), refreshUser({ silent: true })]);
+            await Promise.allSettled([
+              load({ silent: true, notify: false }),
+              refreshUser({ silent: true }),
+            ]);
           } catch (verifyErr) {
+            console.error('[razorpay] Payment verification failed:', verifyErr);
             const msg = getApiErrorMessage(
               verifyErr,
               'Payment verification failed. Your subscription was not changed.'
             );
             setPaymentFeedback({ tone: 'error', title: 'Verification failed', message: msg });
             toast.error(msg);
-            await load({ silent: true });
+            await load({ silent: true, notify: false });
           } finally {
             setProcessingPlan(null);
           }
@@ -216,8 +278,8 @@ export default function SubscriptionPage() {
                 status: 'cancelled',
                 reason: 'Checkout closed by user',
               });
-            } catch {
-              // Non-fatal; webhook/server state remains authoritative.
+            } catch (cancelErr) {
+              console.warn('[razorpay] Unable to record checkout cancellation:', cancelErr);
             }
             setPaymentFeedback({
               tone: 'warning',
@@ -225,7 +287,7 @@ export default function SubscriptionPage() {
               message: 'Checkout was closed before payment completed. No charges were confirmed.',
             });
             setProcessingPlan(null);
-            load({ silent: true });
+            load({ silent: true, notify: false });
           },
         },
       };
@@ -240,26 +302,95 @@ export default function SubscriptionPage() {
             code: errInfo.code || 'PAYMENT_FAILED',
             reason: errInfo.description || 'Payment failed',
           });
-        } catch {
-          // Non-fatal; server webhook remains authoritative.
+        } catch (failErr) {
+          console.warn('[razorpay] Unable to record failed payment:', failErr);
         }
         const msg = errInfo.description || 'Payment failed. Please try another test payment method.';
         setPaymentFeedback({ tone: 'error', title: 'Payment failed', message: msg });
         toast.error(msg);
-        setProcessingPlan(null);
-        load({ silent: true });
+        // Keep modal retryable; do not trigger a premature refresh toast while modal stays open.
       });
 
       razorpay.open();
     } catch (err) {
-      const msg = getApiErrorMessage(err, 'Unable to start Razorpay checkout.');
+      console.error('[razorpay] Checkout failed to start:', err);
+      const msg = getApiErrorMessage(err, 'Unable to start checkout.');
       setPaymentFeedback({ tone: 'error', title: 'Could not start payment', message: msg });
       toast.error(msg);
       setProcessingPlan(null);
     }
   };
 
+  const handleMockOutcome = async (outcome) => {
+    if (!mockOrder?.orderId || mockActionBusy) return;
+    setMockActionBusy(outcome);
+
+    try {
+      const payload = { orderId: mockOrder.orderId, outcome };
+      if (outcome === 'failed') {
+        payload.code = 'SIMULATED_FAILURE';
+        payload.reason = 'Simulated payment failure in Test Mode';
+      } else if (outcome === 'cancelled') {
+        payload.reason = 'Simulated checkout cancelled by user';
+      }
+
+      const res = await paymentService.mockConfirmPayment(payload);
+
+      if (outcome === 'success') {
+        const msg = res?.data?.alreadyProcessed
+          ? 'Payment was already verified and applied.'
+          : `${mockOrder.planName} (${mockOrder.billingCycle}) subscription activated (Simulated Test Mode).`;
+        setPaymentFeedback({ tone: 'success', title: 'Payment verified (Simulated)', message: msg });
+        toast.success(msg);
+        await Promise.allSettled([
+          load({ silent: true, notify: false }),
+          refreshUser({ silent: true }),
+        ]);
+      } else if (outcome === 'failed') {
+        const msg = 'Simulated payment failure recorded. Your subscription was not changed.';
+        setPaymentFeedback({ tone: 'error', title: 'Payment failed (Simulated)', message: msg });
+        toast.error(msg);
+        await load({ silent: true, notify: false });
+      } else {
+        setPaymentFeedback({
+          tone: 'warning',
+          title: 'Payment cancelled',
+          message: 'Simulated checkout was cancelled. No changes were applied to your plan.',
+        });
+        await load({ silent: true, notify: false });
+      }
+
+      setMockOrder(null);
+      setProcessingPlan(null);
+    } catch (err) {
+      console.error('[mock-billing] Failed to process simulated payment:', err);
+      const msg = getApiErrorMessage(err, 'Unable to complete simulated checkout.');
+      setPaymentFeedback({ tone: 'error', title: 'Simulated payment error', message: msg });
+      toast.error(msg);
+    } finally {
+      setMockActionBusy(null);
+    }
+  };
+
   const currentPlanId = subscription?.effectivePlan || subscription?.plan;
+
+  const handleSelectPlan = (plan) => {
+    if (!plan || plan.id === 'free' || processingPlan) return;
+    const currentRank = PLAN_RANK[currentPlanId] ?? 0;
+    const targetRank = PLAN_RANK[plan.id] ?? 0;
+    const exceedsLimit =
+      typeof plan.maxWebsites === 'number' &&
+      typeof websiteCount === 'number' &&
+      websiteCount > plan.maxWebsites;
+
+    if (targetRank < currentRank && exceedsLimit) {
+      setDowngradeConfirmPlan(plan);
+      return;
+    }
+
+    setDowngradeConfirmPlan(null);
+    handleCheckout(plan);
+  };
   const currentPlanName = formatPlanName(currentPlanId, plans);
   const statusLabel = subscription?.isActive
     ? 'Active'
@@ -354,11 +485,14 @@ export default function SubscriptionPage() {
                       label="Websites"
                       used={websiteCount}
                       limit={limits.maxWebsites}
+                      unlimited={limits.maxWebsites === null}
                       icon={Globe}
                       helper={
-                        typeof limits.maxWebsites === 'number'
-                          ? `Website slots used on the ${currentPlanName} plan.`
-                          : undefined
+                        limits.maxWebsites === null
+                          ? `Unlimited websites on the ${currentPlanName} plan.`
+                          : typeof limits.maxWebsites === 'number'
+                            ? `Website slots used on the ${currentPlanName} plan.`
+                            : undefined
                       }
                     />
                   </CardContent>
@@ -384,8 +518,19 @@ export default function SubscriptionPage() {
                 <CardHeader title="Usage details" description="Limits and current usage for this billing period." />
                 <CardContent>
                   <dl className="grid gap-3 sm:grid-cols-2">
-                    <DetailBlock label="Website limit" value={limits.maxWebsites ?? '—'} />
+                    <DetailBlock
+                      label="Website limit"
+                      value={limits.maxWebsites === null ? 'Unlimited' : (limits.maxWebsites ?? '—')}
+                    />
                     <DetailBlock label="Websites used" value={websiteCount ?? '—'} />
+                    <DetailBlock
+                      label="Shortest audit schedule"
+                      value={formatScheduleLabel(limits.shortestScheduleMinutes)}
+                    />
+                    <DetailBlock
+                      label="AI suggestions"
+                      value={limits.aiSuggestions ? 'Included' : 'Not included (report only)'}
+                    />
                     <DetailBlock
                       label="Monthly audit limit"
                       value={usage.monthlyAuditLimit ?? limits.monthlyAudits ?? '—'}
@@ -438,7 +583,39 @@ export default function SubscriptionPage() {
                 </div>
               }
             />
-            <CardContent>
+            <CardContent className="space-y-4">
+              {downgradeConfirmPlan ? (
+                <Alert
+                  tone="warning"
+                  title={`Downgrade warning: ${downgradeConfirmPlan.name} allows ${downgradeConfirmPlan.maxWebsites} website${downgradeConfirmPlan.maxWebsites === 1 ? '' : 's'}`}
+                  action={
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setDowngradeConfirmPlan(null)}
+                        disabled={Boolean(processingPlan)}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        size="sm"
+                        loading={processingPlan === downgradeConfirmPlan.id}
+                        onClick={() => {
+                          const target = downgradeConfirmPlan;
+                          setDowngradeConfirmPlan(null);
+                          handleCheckout(target);
+                        }}
+                      >
+                        Confirm &amp; continue
+                      </Button>
+                    </div>
+                  }
+                >
+                  You currently have {websiteCount} websites. Moving to {downgradeConfirmPlan.name} will keep your oldest {downgradeConfirmPlan.maxWebsites} active and pause the remaining {websiteCount - downgradeConfirmPlan.maxWebsites} website{websiteCount - downgradeConfirmPlan.maxWebsites === 1 ? '' : 's'}. All schedules will be clamped to {formatScheduleLabel(downgradeConfirmPlan.shortestScheduleMinutes)}.
+                </Alert>
+              ) : null}
+
               {plans.length === 0 ? (
                 <p className="text-sm text-gray-500">No plans available.</p>
               ) : (
@@ -446,8 +623,10 @@ export default function SubscriptionPage() {
                   {plans.map((plan) => {
                     const isCurrent = plan.id === currentPlanId;
                     const isPaid = plan.id !== 'free';
+                    const isDowngrade = (PLAN_RANK[plan.id] ?? 0) < (PLAN_RANK[currentPlanId] ?? 0);
                     const amountPaise = plan.pricing?.[billingCycle];
                     const isBusy = processingPlan === plan.id;
+                    const entitlements = getPlanEntitlements(plan);
 
                     return (
                       <div
@@ -475,17 +654,16 @@ export default function SubscriptionPage() {
                           </p>
 
                           <ul className="mt-5 space-y-2.5 text-sm text-gray-700">
+                            {entitlements.map((item) => (
+                              <li key={item} className="flex items-start gap-2">
+                                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
+                                <span>{item}</span>
+                              </li>
+                            ))}
                             <li className="flex items-start gap-2">
                               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
                               <span>
-                                <span className="font-medium text-gray-900">{plan.maxWebsites}</span>{' '}
-                                website{plan.maxWebsites === 1 ? '' : 's'}
-                              </span>
-                            </li>
-                            <li className="flex items-start gap-2">
-                              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" aria-hidden="true" />
-                              <span>
-                                <span className="font-medium text-gray-900">{plan.monthlyAudits}</span> audits per month
+                                <span className="font-medium text-gray-900">{plan.monthlyAudits}</span> manual/monthly audits
                               </span>
                             </li>
                           </ul>
@@ -494,22 +672,26 @@ export default function SubscriptionPage() {
                         <div className="mt-5 border-t border-gray-100 pt-4">
                           {isPaid ? (
                             <Button
-                              variant={isCurrent ? 'secondary' : 'primary'}
+                              variant={isCurrent || isDowngrade ? 'secondary' : 'primary'}
                               className="w-full"
                               icon={CreditCard}
                               loading={isBusy}
                               disabled={Boolean(processingPlan)}
-                              onClick={() => handleCheckout(plan)}
+                              onClick={() => handleSelectPlan(plan)}
                             >
                               {isBusy
                                 ? 'Processing...'
                                 : isCurrent
                                   ? `Extend ${plan.name} (Test Mode)`
-                                  : `Upgrade to ${plan.name} (Test Mode)`}
+                                  : isDowngrade
+                                    ? `Switch to ${plan.name} (Test Mode)`
+                                    : `Upgrade to ${plan.name} (Test Mode)`}
                             </Button>
                           ) : (
                             <p className="text-xs font-medium text-gray-500">
-                              {isCurrent ? 'This is your current plan.' : 'Included as the default free tier.'}
+                              {isCurrent
+                                ? 'This is your current plan.'
+                                : 'If your paid plan expires, you revert to Free: oldest 1 website stays active, excess sites pause, and schedules clamp to Daily.'}
                             </p>
                           )}
                         </div>
@@ -526,7 +708,16 @@ export default function SubscriptionPage() {
               title="Payment history"
               description="Orders and verified transactions for your account (Razorpay Test Mode)."
             />
-            {payments.length === 0 ? (
+            {paymentsError ? (
+              <CardContent>
+                <ErrorState
+                  title="Could not load payment history"
+                  message={paymentsError}
+                  onRetry={() => load({ silent: true })}
+                  retryLabel="Retry"
+                />
+              </CardContent>
+            ) : payments.length === 0 ? (
               <CardContent>
                 <p className="text-sm text-gray-500">No payments recorded yet.</p>
               </CardContent>
@@ -580,6 +771,74 @@ export default function SubscriptionPage() {
           </Card>
         </>
       )}
+      <Modal
+        title="Test Mode Checkout (Simulated)"
+        description="Complete, fail, or cancel this simulated payment order."
+        isOpen={Boolean(mockOrder)}
+        onClose={mockActionBusy ? () => {} : () => handleMockOutcome('cancelled')}
+        maxWidth="max-w-md"
+      >
+        {mockOrder ? (
+          <div className="space-y-4">
+            <div className="rounded-md border border-gray-200 bg-gray-50 p-4">
+              <dl className="space-y-2 text-sm">
+                <div className="flex items-center justify-between gap-4">
+                  <dt className="text-gray-500">Plan</dt>
+                  <dd className="font-semibold text-gray-900">{mockOrder.planName}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <dt className="text-gray-500">Billing cycle</dt>
+                  <dd className="font-medium capitalize text-gray-900">{mockOrder.billingCycle}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-4 border-t border-gray-200 pt-2">
+                  <dt className="text-gray-500">Amount</dt>
+                  <dd className="text-lg font-semibold tabular-nums text-gray-900">
+                    {formatInrFromPaise(mockOrder.amount)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <dt className="text-xs text-gray-500">Order ID</dt>
+                  <dd className="truncate font-mono text-xs text-gray-600">{mockOrder.orderId}</dd>
+                </div>
+              </dl>
+            </div>
+
+            <Alert tone="info">
+              Simulated billing provider active for this demo. No real card or money is used.
+            </Alert>
+
+            <div className="flex flex-col gap-2 pt-1">
+              <Button
+                className="w-full"
+                icon={CreditCard}
+                loading={mockActionBusy === 'success'}
+                disabled={Boolean(mockActionBusy)}
+                onClick={() => handleMockOutcome('success')}
+              >
+                Pay (Test Mode)
+              </Button>
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  variant="secondary"
+                  loading={mockActionBusy === 'failed'}
+                  disabled={Boolean(mockActionBusy)}
+                  onClick={() => handleMockOutcome('failed')}
+                >
+                  Simulate Failure
+                </Button>
+                <Button
+                  variant="secondary"
+                  loading={mockActionBusy === 'cancelled'}
+                  disabled={Boolean(mockActionBusy)}
+                  onClick={() => handleMockOutcome('cancelled')}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </Modal>
     </div>
   );
 }

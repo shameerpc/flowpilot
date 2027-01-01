@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { WEBSITE_SCHEDULES } from '../config/plans.js';
 
 export const WEBSITE_STATUSES = Object.freeze(['active', 'inactive']);
 export const WEBSITE_VERIFICATION_STATUSES = Object.freeze([
@@ -43,8 +44,34 @@ const websiteSchema = new mongoose.Schema(
       enum: [...WEBSITE_VERIFICATION_STATUSES],
       default: 'pending',
     },
+    schedule: {
+      type: String,
+      enum: [...WEBSITE_SCHEDULES],
+      default: 'daily',
+      required: true,
+    },
+    nextAuditAt: {
+      type: Date,
+      default: () => new Date(),
+    },
+    // Set to true automatically on plan downgrade when website count exceeds new plan limit.
+    isPausedByPlan: {
+      type: Boolean,
+      default: false,
+    },
     lastAuditAt: {
       type: Date,
+      default: null,
+    },
+    latestScore: {
+      type: Number,
+      default: null,
+      min: 0,
+      max: 100,
+    },
+    latestAuditRunId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'AuditRun',
       default: null,
     },
   },
@@ -58,6 +85,7 @@ const websiteSchema = new mongoose.Schema(
 websiteSchema.index({ user: 1, normalizedUrl: 1 }, { unique: true });
 websiteSchema.index({ user: 1, createdAt: -1 });
 websiteSchema.index({ user: 1, status: 1 });
+websiteSchema.index({ status: 1, isPausedByPlan: 1, nextAuditAt: 1 });
 
 websiteSchema.set('toJSON', {
   transform: (doc, ret) => {

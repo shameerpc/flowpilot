@@ -559,10 +559,10 @@ describe('Website management APIs', { concurrency: false }, () => {
       assert.equal(proBlocked.body.code, 'WEBSITE_LIMIT_EXCEEDED');
       assert.equal(proBlocked.body.errors.maxWebsites, 10);
 
-      // Business: fill up to 50 total, then 51st blocked over HTTP.
+      // Business: unlimited websites (adding 40 more succeeds beyond 50).
       await upgradePlan(accessToken, 'business');
       await Promise.all(
-        Array.from({ length: 40 }, (_, i) =>
+        Array.from({ length: 45 }, (_, i) =>
           createWebsiteForUser(
             userId,
             { name: `Biz Site ${i}`, url: `https://biz-${i}.flowpilot-limit-test.com` },
@@ -570,16 +570,9 @@ describe('Website management APIs', { concurrency: false }, () => {
           )
         )
       );
-      assert.equal(await Website.countDocuments({ user: userId }), 50);
+      assert.equal(await Website.countDocuments({ user: userId }), 55);
 
-      const bizBlocked = await postWebsite(accessToken, {
-        name: 'Business Overflow',
-        url: 'https://example.net',
-      }).expect(403);
-      assert.equal(bizBlocked.body.code, 'WEBSITE_LIMIT_EXCEEDED');
-      assert.equal(bizBlocked.body.errors.maxWebsites, 50);
-
-      // Deleting one website frees a real slot so adding a new one succeeds.
+      // Deleting one website reduces total count cleanly.
       const listed = await request(app)
         .get('/api/websites')
         .set('Authorization', `Bearer ${accessToken}`)
@@ -594,7 +587,7 @@ describe('Website management APIs', { concurrency: false }, () => {
         name: 'Replacement After Delete',
         url: 'https://example.net',
       }).expect(201);
-      assert.equal(await Website.countDocuments({ user: userId }), 50);
+      assert.equal(await Website.countDocuments({ user: userId }), 55);
     });
 
     it('Enforces exact limits under 20-way concurrent HTTP creation on Free and Pro plans', async () => {
@@ -631,7 +624,7 @@ describe('Website management APIs', { concurrency: false }, () => {
       assert.equal(await Website.countDocuments({ user: proUser.userId }), 10);
     });
 
-    it('Enforces Business limit of 50 under 60 concurrent HTTP creation requests', async () => {
+    it('Allows unlimited Business creations under 60 concurrent HTTP requests', async () => {
       const { userId, accessToken } = await registerAndGetToken();
       await upgradePlan(accessToken, 'business');
 
@@ -644,9 +637,8 @@ describe('Website management APIs', { concurrency: false }, () => {
         )
       );
 
-      assert.equal(results.filter((res) => res.status === 201).length, 50);
-      assert.equal(results.filter((res) => res.status === 403).length, 10);
-      assert.equal(await Website.countDocuments({ user: userId }), 50);
+      assert.equal(results.filter((res) => res.status === 201).length, 60);
+      assert.equal(await Website.countDocuments({ user: userId }), 60);
     });
 
     it('Blocks new website creation when subscription expires to Free limits', async () => {

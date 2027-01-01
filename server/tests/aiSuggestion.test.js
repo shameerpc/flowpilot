@@ -177,8 +177,23 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
     assert.ok(httpMeta.verifiedFacts.some((f) => f.includes('HTTP without HTTPS')));
   });
 
-  it('Returns 503 AI_NOT_CONFIGURED gracefully when OPENAI_API_KEY is missing without consuming quota', async () => {
+  it('Blocks Free plan users with 403 AI_NOT_AVAILABLE_ON_PLAN and returns 503 on Pro when API key is missing', async () => {
     const { user, cookieHeader, website } = await registerLoginAndWebsite();
+
+    // Free plan is blocked server-side before checking API key or quota.
+    const freeRes = await request(app)
+      .post(`/api/websites/${website.id}/suggestions`)
+      .set('Cookie', cookieHeader)
+      .send({ focus: 'all' })
+      .expect(403);
+    assert.equal(freeRes.body.code, 'AI_NOT_AVAILABLE_ON_PLAN');
+
+    // Upgrade to Pro -> now reaches configuration check (503 AI_NOT_CONFIGURED).
+    await request(app)
+      .post('/api/subscriptions/upgrade')
+      .set('Cookie', cookieHeader)
+      .send({ plan: 'pro' })
+      .expect(200);
 
     const res = await request(app)
       .post(`/api/websites/${website.id}/suggestions`)
@@ -199,7 +214,13 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
   });
 
   it('Generates, persists, and lists AI suggestions with mocked OpenAI client and enforces monthly quota', async () => {
-    const { user, website } = await registerLoginAndWebsite();
+    const { user, cookieHeader, website } = await registerLoginAndWebsite();
+    await request(app)
+      .post('/api/subscriptions/upgrade')
+      .set('Cookie', cookieHeader)
+      .send({ plan: 'pro' })
+      .expect(200);
+
     let capturedBody;
     let capturedHeaders;
 
@@ -235,15 +256,14 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
     assert.equal(history.history[0].id, result.suggestion.id);
     assert.equal(history.pagination.total, 1);
 
-    // Exhaust remaining Free plan quota (5 total).
-    for (let i = 0; i < 4; i++) {
-      await generateWebsiteSuggestions(
-        user.id,
-        website.id,
-        { focus: 'seo' },
-        { apiKey: 'sk-test-mock-only', httpClient: mockHttp }
-      );
-    }
+    // Pro plan quota is 100; simulate 99 already used so next succeeds and 101st fails.
+    await Subscription.updateOne({ user: user.id }, { $set: { auditsUsedThisMonth: 99 } });
+    await generateWebsiteSuggestions(
+      user.id,
+      website.id,
+      { focus: 'seo' },
+      { apiKey: 'sk-test-mock-only', httpClient: mockHttp }
+    );
 
     await assert.rejects(
       generateWebsiteSuggestions(
@@ -256,16 +276,21 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
     );
 
     // Deleting the website cleans up its associated AI suggestion history.
-    assert.equal(await AiSuggestion.countDocuments({ website: website.id }), 5);
+    assert.equal(await AiSuggestion.countDocuments({ website: website.id }), 2);
     await request(app)
       .delete(`/api/websites/${website.id}`)
-      .set('Cookie', (await request(app).post('/api/auth/login').send({ email: user.email, password: 'Password123!' }).expect(200)).headers['set-cookie'].map((c) => c.split(';')[0]).join('; '))
+      .set('Cookie', cookieHeader)
       .expect(200);
     assert.equal(await AiSuggestion.countDocuments({ website: website.id }), 0);
   });
 
   it('Maps OpenAI timeout, rate limit, auth, and malformed JSON errors safely without consuming quota', async () => {
-    const { user, website } = await registerLoginAndWebsite();
+    const { user, cookieHeader, website } = await registerLoginAndWebsite();
+    await request(app)
+      .post('/api/subscriptions/upgrade')
+      .set('Cookie', cookieHeader)
+      .send({ plan: 'pro' })
+      .expect(200);
 
     const cases = [
       {

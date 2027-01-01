@@ -28,13 +28,23 @@ function normalizePlans(response) {
 }
 
 function computeWebsiteStats(websites) {
+  const scored = websites.filter((w) => Number.isFinite(w.latestScore));
+  const avgScore =
+    scored.length > 0
+      ? Math.round(scored.reduce((sum, w) => sum + w.latestScore, 0) / scored.length)
+      : null;
+
   return {
     total: websites.length,
     active: websites.filter((w) => w.status === 'active').length,
     inactive: websites.filter((w) => w.status === 'inactive').length,
+    pausedByPlan: websites.filter((w) => w.isPausedByPlan).length,
+    scheduledActive: websites.filter((w) => w.status === 'active' && !w.isPausedByPlan).length,
     verified: websites.filter((w) => w.verificationStatus === 'verified').length,
     pending: websites.filter((w) => w.verificationStatus === 'pending').length,
     failed: websites.filter((w) => w.verificationStatus === 'failed').length,
+    scoredCount: scored.length,
+    avgScore,
   };
 }
 
@@ -127,42 +137,47 @@ export default function DashboardPage() {
       icon: Globe,
     },
     {
-      label: 'Active websites',
-      value: statUnavailable ? '—' : stats.active,
+      label: 'Scheduled active',
+      value: statUnavailable ? '—' : stats.scheduledActive,
       note: !hasWebsitesData
         ? 'Website data unavailable.'
-        : hasWebsites
-          ? 'Currently marked active.'
-          : 'No active websites.',
+        : stats.pausedByPlan > 0
+          ? `${stats.pausedByPlan} paused by plan limit`
+          : hasWebsites
+            ? 'Active for scheduled audits.'
+            : 'No scheduled websites.',
       icon: Activity,
     },
     {
-      label: 'Verified websites',
-      value: statUnavailable ? '—' : stats.verified,
+      label: 'Average audit score',
+      value: statUnavailable ? '—' : stats.avgScore !== null ? `${stats.avgScore}/100` : '—',
       note: !hasWebsitesData
-        ? 'Verification data unavailable.'
-        : hasWebsites
-          ? `${stats.pending} pending verification`
-          : 'No verification data yet.',
+        ? 'Audit data unavailable.'
+        : stats.scoredCount > 0
+          ? `Across ${stats.scoredCount} audited website${stats.scoredCount === 1 ? '' : 's'}.`
+          : 'Run an audit to see scores.',
       icon: ShieldCheck,
     },
     {
       label: 'Needs attention',
-      value: statUnavailable ? '—' : stats.failed + stats.inactive,
+      value: statUnavailable ? '—' : stats.failed + stats.inactive + stats.pausedByPlan,
       note: !hasWebsitesData
         ? 'Website data unavailable.'
         : hasWebsites
-          ? `${stats.failed} failed verification, ${stats.inactive} inactive`
+          ? `${stats.failed} failed, ${stats.inactive} inactive${stats.pausedByPlan ? `, ${stats.pausedByPlan} paused` : ''}`
           : 'Nothing to review.',
       icon: AlertTriangle,
     },
   ];
 
   const planLimit = subscription?.limits?.maxWebsites;
-  const usageNote =
-    typeof planLimit === 'number' && hasWebsitesData
+  const usageNote = hasWebsitesData
+    ? typeof planLimit === 'number'
       ? `Using ${stats.total} of ${planLimit} website slot${planLimit === 1 ? '' : 's'} on your current plan.`
-      : null;
+      : planLimit === null
+        ? `Using ${stats.total} websites (Unlimited on your current plan).`
+        : null
+    : null;
 
   return (
     <div className="space-y-6">
@@ -302,7 +317,7 @@ export default function DashboardPage() {
                   </li>
                   <li className="flex gap-2">
                     <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-gray-400" aria-hidden="true" />
-                    <span>Run audits when the audit feature is available.</span>
+                    <span>Open any website to run a manual audit and inspect its JSON report.</span>
                   </li>
                   <li className="flex gap-2">
                     <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-gray-400" aria-hidden="true" />

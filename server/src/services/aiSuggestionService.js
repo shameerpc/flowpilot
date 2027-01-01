@@ -2,6 +2,7 @@ import axios from 'axios';
 import AiSuggestion from '../models/AiSuggestion.js';
 import { getWebsiteForUser } from './websiteService.js';
 import {
+  resolveEffectiveAccess,
   checkMonthlyAuditLimit,
   consumeMonthlyAudits,
 } from './subscriptionService.js';
@@ -12,7 +13,14 @@ import {
   openAiStructuredResponseSchema,
 } from '../validators/aiSuggestionValidator.js';
 
-const OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions';
+const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
+
+const resolveOpenAiChatCompletionsUrl = (baseUrl) => {
+  const normalized = (baseUrl || DEFAULT_OPENAI_BASE_URL).trim().replace(/\/+$/, '');
+  // If the configured base already ends with /chat/completions, don't append it twice.
+  if (/\/chat\/completions$/i.test(normalized)) return normalized;
+  return `${normalized}/chat/completions`;
+};
 
 const cleanText = (value, maxLength = 100) =>
   String(value || '')
@@ -147,10 +155,11 @@ const mapOpenAiError = (error) => {
 };
 
 const callOpenAiChatCompletions = async (
-  { websiteMetadata, focus },
+  { websiteMetadata, focus, auditReport = null },
   {
-    apiKey = env.openaiApiKey,
-    model = env.openaiModel,
+    apiKey = env.aiApiKey,
+    model = env.aiModel,
+    baseUrl = env.aiBaseUrl,
     timeoutMs = env.openaiTimeoutMs,
     httpClient = axios,
   } = {}
@@ -163,15 +172,16 @@ const callOpenAiChatCompletions = async (
     );
   }
 
-  const userPayload = JSON.stringify({
-    focus,
-    websiteMetadata,
-  });
+  const userPayload = JSON.stringify(
+    auditReport
+      ? { focus, websiteMetadata, auditReport }
+      : { focus, websiteMetadata }
+  );
 
   let response;
   try {
     response = await httpClient.post(
-      OPENAI_CHAT_COMPLETIONS_URL,
+      resolveOpenAiChatCompletionsUrl(baseUrl),
       {
         model,
         temperature: 0.3,
@@ -263,8 +273,18 @@ export const generateWebsiteSuggestions = async (
   // 1. Ownership check (returns 404 for invalid ID, missing, or non-owned website).
   const website = await getWebsiteForUser(userId, websiteId);
 
-  // 2. Check provider configuration BEFORE checking/consuming user quota.
-  const apiKey = options.apiKey !== undefined ? options.apiKey : env.openaiApiKey;
+  // 2. Enforce plan entitlement server-side (Free plan cannot access AI suggestions).
+  const { planConfig } = await resolveEffectiveAccess(userId);
+  if (!planConfig.aiSuggestions) {
+    throw new ApiError(
+      403,
+      'AI suggestions are available on Pro and Business plans only.',
+      'AI_NOT_AVAILABLE_ON_PLAN'
+    );
+  }
+
+  // 3. Check provider configuration BEFORE checking/consuming user quota.
+  const apiKey = options.apiKey !== undefined ? options.apiKey : env.aiApiKey;
   if (!apiKey) {
     throw new ApiError(
       503,
@@ -273,16 +293,17 @@ export const generateWebsiteSuggestions = async (
     );
   }
 
-  // 3. Non-mutating quota pre-check so we do not call OpenAI when out of quota.
+  // 4. Non-mutating quota pre-check so we do not call the AI provider when out of quota.
   await checkMonthlyAuditLimit(userId, { amount: 1 });
 
-  // 4. Build verified-only metadata (zero user PII) and call OpenAI.
+  // 5. Build verified-only metadata (zero user PII) and call AI provider.
   const { metadataForPrompt, verifiedFacts } = buildVerifiedWebsiteMetadata(website);
   const aiResult = await callOpenAiChatCompletions(
     { websiteMetadata: metadataForPrompt, focus },
     {
       apiKey,
-      model: options.model ?? env.openaiModel,
+      model: options.model ?? env.aiModel,
+      baseUrl: options.baseUrl ?? env.aiBaseUrl,
       timeoutMs: options.timeoutMs ?? env.openaiTimeoutMs,
       httpClient: options.httpClient,
     }
@@ -314,6 +335,66 @@ export const generateWebsiteSuggestions = async (
   };
 };
 
+// Generates AI suggestions directly from a structured JSON audit report (never raw HTML).
+export const generateSuggestionsFromAuditReport = async (
+  userId,
+  website,
+  auditReport,
+  options = {}
+) => {
+  const { planConfig } = await resolveEffectiveAccess(userId);
+  if (!planConfig.aiSuggestions) {
+    throw new ApiError(
+      403,
+      'AI suggestions are available on Pro and Business plans only.',
+      'AI_NOT_AVAILABLE_ON_PLAN'
+    );
+  }
+
+  const apiKey = options.apiKey !== undefined ? options.apiKey : env.aiApiKey;
+  if (!apiKey) {
+    throw new ApiError(
+      503,
+      'AI suggestions are not configured on this server yet.',
+      'AI_NOT_CONFIGURED'
+    );
+  }
+
+  const { metadataForPrompt } = buildVerifiedWebsiteMetadata(website);
+  const structuredReport = {
+    overallScore: auditReport.overallScore,
+    categoryScores: auditReport.categoryScores,
+    pagesScanned: auditReport.pagesScanned,
+    issues: Array.isArray(auditReport.issues) ? auditReport.issues.slice(0, 25) : [],
+    metrics: {
+      isHttps: Boolean(auditReport.checks?.isHttps),
+      statusCode: auditReport.checks?.statusCode ?? null,
+      responseTimeMs: auditReport.checks?.responseTimeMs ?? null,
+      pageSizeBytes: auditReport.checks?.pageSizeBytes ?? null,
+      hasTitle: Boolean(auditReport.checks?.title),
+      hasMetaDescription: Boolean(auditReport.checks?.metaDescription),
+      h1Count: auditReport.checks?.h1Count ?? 0,
+      imagesMissingAlt: auditReport.checks?.imagesMissingAlt ?? 0,
+      totalImages: auditReport.checks?.totalImages ?? 0,
+      robotsFound: Boolean(auditReport.checks?.robotsTxt?.found),
+      sitemapFound: Boolean(auditReport.checks?.sitemapXml?.found),
+      structuredDataTypes: auditReport.checks?.structuredData?.types || [],
+      pageSpeedScore: auditReport.checks?.pageSpeed?.performanceScore ?? null,
+    },
+  };
+
+  return callOpenAiChatCompletions(
+    { websiteMetadata: metadataForPrompt, focus: 'all', auditReport: structuredReport },
+    {
+      apiKey,
+      model: options.model ?? env.aiModel,
+      baseUrl: options.baseUrl ?? env.aiBaseUrl,
+      timeoutMs: options.timeoutMs ?? env.openaiTimeoutMs,
+      httpClient: options.httpClient,
+    }
+  );
+};
+
 export const listWebsiteSuggestions = async (userId, websiteId, query = {}) => {
   // Enforce website ownership first (404 for non-owners or invalid IDs).
   const website = await getWebsiteForUser(userId, websiteId);
@@ -333,7 +414,8 @@ export const listWebsiteSuggestions = async (userId, websiteId, query = {}) => {
   ]);
 
   return {
-    configured: Boolean(env.openaiApiKey),
+    configured: Boolean(env.aiApiKey),
+    provider: env.aiProvider,
     history: docs.map(toPublicSuggestion),
     pagination: {
       page,
