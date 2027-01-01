@@ -9,6 +9,9 @@ const startServer = async () => {
 
   const server = app.listen(env.port, () => {
     console.log(`FlowPilot API listening on port ${env.port} (${env.nodeEnv})`);
+    console.log(
+      `[config] AI: provider=${env.aiProvider}, model=${env.aiModel}, keyConfigured=${Boolean(env.aiApiKey)}, cronEnabled=${env.enableCronJobs}`
+    );
   });
 
   startCronJobs();

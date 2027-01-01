@@ -589,5 +589,40 @@ describe('Phase A: Audit engine, schedules, downgrade, and subscription webhooks
       .expect(200);
     assert.ok(detailRes.body.data.run.checks);
     assert.ok(Number.isFinite(detailRes.body.data.run.overallScore));
+
+    // Stale 'running' audits are recovered automatically (requeued or failed if max attempts reached).
+    const { recoverStaleAuditRuns } = await import('../src/services/cronJobs.js');
+    const staleStart = new Date(Date.now() - 15 * 60_000);
+    const requeueDoc = await AuditRun.create({
+      website: freeSite.id,
+      user: freeUser.user.id,
+      status: 'running',
+      trigger: 'manual',
+      priority: 1,
+      idempotencyKey: 'stale-requeue-1',
+      attempt: 1,
+      maxAttempts: 3,
+      startedAt: staleStart,
+      aiStatus: 'skipped_plan',
+    });
+    const failDoc = await AuditRun.create({
+      website: freeSite.id,
+      user: freeUser.user.id,
+      status: 'running',
+      trigger: 'manual',
+      priority: 1,
+      idempotencyKey: 'stale-fail-1',
+      attempt: 3,
+      maxAttempts: 3,
+      startedAt: staleStart,
+      aiStatus: 'skipped_plan',
+    });
+
+    const recovery = await recoverStaleAuditRuns({ now: new Date() });
+    assert.equal(recovery.recoveredCount, 2);
+    assert.equal(recovery.requeuedCount, 1);
+    assert.equal(recovery.failedCount, 1);
+    assert.equal((await AuditRun.findById(requeueDoc._id).lean()).status, 'queued');
+    assert.equal((await AuditRun.findById(failDoc._id).lean()).status, 'failed');
   });
 });

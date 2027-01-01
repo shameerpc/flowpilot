@@ -17,7 +17,7 @@ export const listSuggestionsQuerySchema = z.object({
 });
 
 export const openAiStructuredResponseSchema = z.object({
-  summary: z.string().trim().min(1).max(500),
+  summary: z.string().trim().min(1).max(800),
   suggestions: z
     .array(
       z.object({
@@ -26,7 +26,7 @@ export const openAiStructuredResponseSchema = z.object({
         recommendation: z.string().trim().min(1).max(1000),
         priority: z.enum([...AI_SUGGESTION_PRIORITIES]),
         basis: z.enum([...AI_SUGGESTION_BASES]),
-        verificationNote: z.string().trim().max(300).optional().default(''),
+        verificationNote: z.string().trim().max(500).optional().default(''),
       })
     )
     .min(1)

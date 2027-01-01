@@ -56,7 +56,7 @@ const suggestionItemSchema = new mongoose.Schema(
       type: String,
       default: '',
       trim: true,
-      maxlength: 300,
+      maxlength: 500,
     },
   },
   { _id: false }
@@ -94,7 +94,7 @@ const aiSuggestionSchema = new mongoose.Schema(
       type: String,
       default: '',
       trim: true,
-      maxlength: 500,
+      maxlength: 800,
     },
     suggestions: {
       type: [suggestionItemSchema],
