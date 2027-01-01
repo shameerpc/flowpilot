@@ -625,4 +625,49 @@ describe('Phase A: Audit engine, schedules, downgrade, and subscription webhooks
     assert.equal((await AuditRun.findById(requeueDoc._id).lean()).status, 'queued');
     assert.equal((await AuditRun.findById(failDoc._id).lean()).status, 'failed');
   });
+
+  it('Pinned DNS agent supports Node 20/22 { all: true } and legacy lookup signatures', async () => {
+    const { createPinnedAgents } = await import('../src/utils/urlSafety.js');
+    const { httpAgent, httpsAgent } = createPinnedAgents({ address: '93.184.216.34', family: 4 });
+    const lookup = httpsAgent.options.lookup;
+    assert.equal(typeof httpAgent.options.lookup, 'function');
+
+    await new Promise((resolve, reject) => {
+      lookup('example.com', { all: true }, (err, results) => {
+        try {
+          assert.equal(err, null);
+          assert.deepEqual(results, [{ address: '93.184.216.34', family: 4 }]);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+
+    await new Promise((resolve, reject) => {
+      lookup('example.com', {}, (err, address, family) => {
+        try {
+          assert.equal(err, null);
+          assert.equal(address, '93.184.216.34');
+          assert.equal(family, 4);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+
+    await new Promise((resolve, reject) => {
+      lookup('example.com', (err, address, family) => {
+        try {
+          assert.equal(err, null);
+          assert.equal(address, '93.184.216.34');
+          assert.equal(family, 4);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+  });
 });

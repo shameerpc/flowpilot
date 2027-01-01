@@ -382,9 +382,16 @@ export const normalizeAndValidateWebsiteUrl = async (rawUrl, options = {}) => {
 };
 
 // Pins the socket connection to a pre-validated public IP to prevent DNS-rebinding TOCTOU.
-const createPinnedAgents = (pinned) => {
-  const pinnedLookup = (_hostname, _opts, cb) => {
-    cb(null, pinned.address, pinned.family || 4);
+// Supports both legacy (address, family) and Node 20/22 autoSelectFamily ({ all: true }) lookups.
+export const createPinnedAgents = (pinned) => {
+  const pinnedLookup = (_hostname, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    const options = typeof opts === 'object' && opts !== null ? opts : {};
+    const family = pinned.family || 4;
+    if (options.all) {
+      return callback(null, [{ address: pinned.address, family }]);
+    }
+    return callback(null, pinned.address, family);
   };
   return {
     httpAgent: new http.Agent({ lookup: pinnedLookup, keepAlive: false }),
