@@ -139,24 +139,75 @@ const stripJsonCodeFences = (text) => {
   return match ? match[1].trim() : trimmed;
 };
 
-const extractSafeProviderErrorMessage = (error) => {
-  const data = error?.response?.data;
-  let raw = '';
-  if (typeof data?.error?.message === 'string') {
-    raw = data.error.message;
-  } else if (Array.isArray(data) && typeof data[0]?.error?.message === 'string') {
-    raw = data[0].error.message;
-  } else if (typeof data?.message === 'string') {
-    raw = data.message;
-  } else if (typeof error?.message === 'string') {
-    raw = error.message;
+// Normalizes runtime/overridden API keys (trims whitespace, strips outer quotes and
+// line-wrap whitespace) so Authorization headers are never sent as `Bearer "sk-..."`.
+const normalizeApiKey = (value) => {
+  if (typeof value !== 'string') return '';
+  let key = value.replace(/^\uFEFF/, '').trim();
+  if (
+    key.length >= 2 &&
+    ((key.startsWith('"') && key.endsWith('"')) ||
+      (key.startsWith("'") && key.endsWith("'")))
+  ) {
+    key = key.slice(1, -1).trim();
   }
-  // Never leak Bearer tokens or Google API keys into logs.
-  return raw
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
-    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
-    .replace(/sk-[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]')
+  return key.replace(/\s+/g, '');
+};
+
+// Pure redaction helper (also unit-tested). Never log raw axios errors or request
+// configs, because they contain the Authorization header.
+export const redactSensitiveText = (text, secret = '') => {
+  let out = String(text ?? '');
+  const secretText = typeof secret === 'string' ? secret.trim() : '';
+  if (secretText.length >= 6) {
+    out = out.split(secretText).join('[REDACTED]');
+  }
+  return out
+    .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/AIza[0-9A-Za-z_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/\b(?:sk|gsk|xai)[-_][A-Za-z0-9_-]{6,}/gi, '[REDACTED_KEY]')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
     .slice(0, 300);
+};
+
+const safeUrlForLog = (rawUrl) => {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    // URL.origin strips embedded user:pass credentials; origin + pathname drops query/hash.
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 200);
+  } catch {
+    return String(rawUrl || '').split(/[?#]/)[0].slice(0, 120);
+  }
+};
+
+const extractProviderErrorInfo = (error, apiKey) => {
+  const data = error?.response?.data;
+  const errObj = Array.isArray(data) ? data[0]?.error : data?.error;
+  let raw = '';
+  let providerCode = '';
+  let providerType = '';
+
+  if (errObj && typeof errObj === 'object') {
+    if (typeof errObj.message === 'string') raw = errObj.message;
+    if (errObj.code !== undefined && errObj.code !== null) providerCode = String(errObj.code);
+    if (typeof errObj.type === 'string') providerType = errObj.type;
+    if (!providerType && typeof errObj.status === 'string') providerType = errObj.status;
+  } else if (typeof errObj === 'string') {
+    raw = errObj;
+  }
+
+  if (!raw && typeof data?.message === 'string') raw = data.message;
+  if (!raw && typeof data === 'string') raw = data;
+  if (!raw && typeof error?.message === 'string') raw = error.message;
+
+  return {
+    message: redactSensitiveText(raw, apiKey),
+    providerCode: redactSensitiveText(providerCode, apiKey).slice(0, 60),
+    providerType: redactSensitiveText(providerType, apiKey).slice(0, 60),
+  };
 };
 
 const toPublicSuggestion = (doc) => ({
@@ -175,14 +226,18 @@ const toPublicSuggestion = (doc) => ({
   createdAt: doc.createdAt,
 });
 
-const mapOpenAiError = (error, { provider = env.aiProvider, model = env.aiModel, baseUrl = env.aiBaseUrl } = {}) => {
+const mapOpenAiError = (
+  error,
+  { provider = env.aiProvider, model = env.aiModel, baseUrl = env.aiBaseUrl, apiKey } = {}
+) => {
   if (error instanceof ApiError) return error;
 
   const status = error?.response?.status;
-  const safeDetail = extractSafeProviderErrorMessage(error);
+  const { message: safeDetail, providerCode, providerType } = extractProviderErrorInfo(error, apiKey);
+  const safeBaseUrl = safeUrlForLog(baseUrl);
   if (env.nodeEnv !== 'test') {
     console.error(
-      `[ai] Request failed (provider=${provider}, model=${model}, baseUrl=${baseUrl}, status=${status ?? 'none'}, code=${error?.code ?? 'none'}): ${safeDetail || 'Unknown error'}`
+      `[ai] Provider request failed (provider=${provider}, model=${model}, baseUrl=${safeBaseUrl}, httpStatus=${status ?? 'none'}, axiosCode=${error?.code ?? 'none'}, providerCode=${providerCode || 'none'}, providerType=${providerType || 'none'}): ${safeDetail || 'No provider error message'}`
     );
   }
 
@@ -193,20 +248,34 @@ const mapOpenAiError = (error, { provider = env.aiProvider, model = env.aiModel,
       'AI_TIMEOUT'
     );
   }
+
+  const errorSummary = `${providerCode} ${providerType} ${safeDetail}`;
   if (status === 429) {
+    if (
+      providerCode === 'insufficient_quota' ||
+      /insufficient_quota|exceeded your current quota|check your plan and billing/i.test(errorSummary)
+    ) {
+      return new ApiError(
+        429,
+        'AI provider quota/billing limit exceeded. Check credits or billing for your AI provider account.',
+        'AI_QUOTA_EXCEEDED'
+      );
+    }
     return new ApiError(
       429,
       'AI service rate limit reached. Please try again shortly.',
       'AI_RATE_LIMITED'
     );
   }
-  const isInvalidKeyMessage = /api[_ ]?key.*(invalid|not valid|expired|missing)|unauthenticated|incorrect api key/i.test(
-    safeDetail
-  );
+
+  const isInvalidKeyMessage =
+    /invalid[_\s-]*api[_\s-]*key|api[_\s-]*key[^.]{0,40}(invalid|not valid|expired|missing)|api key not valid|incorrect api key|unauthenticated|authentication (failed|error)/i.test(
+      errorSummary
+    );
   if (status === 401 || status === 403 || (status === 400 && isInvalidKeyMessage)) {
     return new ApiError(
       502,
-      `AI service authentication failed (provider: ${provider}). Check AI_PROVIDER and AI_API_KEY configuration.`,
+      `AI service authentication failed (provider: ${provider}, model: ${model}, HTTP ${status ?? 'unknown'}). Verify AI_PROVIDER and AI_API_KEY belong to the same provider on Render (see Render logs for the sanitized provider error).`,
       'AI_PROVIDER_AUTH_ERROR'
     );
   }
@@ -214,6 +283,13 @@ const mapOpenAiError = (error, { provider = env.aiProvider, model = env.aiModel,
     return new ApiError(
       502,
       `AI model "${model}" or endpoint was not found for provider "${provider}". Verify AI_MODEL and AI_BASE_URL.`,
+      'AI_PROVIDER_ERROR'
+    );
+  }
+  if (status === 400) {
+    return new ApiError(
+      502,
+      `AI provider rejected the request for model "${model}" (provider: ${provider}, HTTP 400). Check AI_MODEL compatibility with AI_BASE_URL (see Render logs for details).`,
       'AI_PROVIDER_ERROR'
     );
   }
@@ -235,7 +311,8 @@ const callOpenAiChatCompletions = async (
     httpClient = axios,
   } = {}
 ) => {
-  if (!apiKey) {
+  const resolvedApiKey = normalizeApiKey(apiKey);
+  if (!resolvedApiKey) {
     throw new ApiError(
       503,
       'AI suggestions are not configured on this server yet.',
@@ -266,14 +343,14 @@ const callOpenAiChatCompletions = async (
       },
       {
         headers: {
-          Authorization: `Bearer ${apiKey}`,
+          Authorization: `Bearer ${resolvedApiKey}`,
           'Content-Type': 'application/json',
         },
         timeout: timeoutMs,
       }
     );
   } catch (error) {
-    throw mapOpenAiError(error, { provider, model, baseUrl });
+    throw mapOpenAiError(error, { provider, model, baseUrl, apiKey: resolvedApiKey });
   }
 
   const rawContent = response?.data?.choices?.[0]?.message?.content;
@@ -363,7 +440,7 @@ export const generateWebsiteSuggestions = async (
   }
 
   // 3. Check provider configuration BEFORE checking/consuming user quota.
-  const apiKey = options.apiKey !== undefined ? options.apiKey : env.aiApiKey;
+  const apiKey = normalizeApiKey(options.apiKey !== undefined ? options.apiKey : env.aiApiKey);
   if (!apiKey) {
     throw new ApiError(
       503,
@@ -431,7 +508,7 @@ export const generateSuggestionsFromAuditReport = async (
     );
   }
 
-  const apiKey = options.apiKey !== undefined ? options.apiKey : env.aiApiKey;
+  const apiKey = normalizeApiKey(options.apiKey !== undefined ? options.apiKey : env.aiApiKey);
   if (!apiKey) {
     throw new ApiError(
       503,

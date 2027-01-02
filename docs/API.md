@@ -530,8 +530,9 @@ Applied to `url` on create and on update when `url` is provided (no HTTP request
   - `focus` (optional, default `"all"`): `"all" | "seo" | "performance" | "security" | "accessibility" | "content"`
 - **Behavior**:
   - Verifies website ownership (`404 WEBSITE_NOT_FOUND` otherwise).
-  - Returns `503 AI_NOT_CONFIGURED` if `OPENAI_API_KEY` is unset (without consuming quota).
-  - Checks monthly audit quota, calls OpenAI Chat Completions with verified website metadata only (no user PII), strictly validates JSON output with Zod, atomically consumes 1 monthly audit quota **only after OpenAI succeeds**, persists `AiSuggestion` history, and writes an `ai.suggestion_generated` audit log.
+  - Returns `503 AI_NOT_CONFIGURED` if `AI_API_KEY` is unset (or `OPENAI_API_KEY` is unset when `AI_PROVIDER=openai`; without consuming quota).
+  - Checks monthly audit quota, calls the configured OpenAI-compatible Chat Completions endpoint (`AI_PROVIDER` / `AI_BASE_URL` / `AI_MODEL`) with verified website metadata only (no user PII), strictly validates JSON output with Zod, atomically consumes 1 monthly audit quota **only after the provider succeeds**, persists `AiSuggestion` history, and writes an `ai.suggestion_generated` audit log.
+  - Provider failures are logged server-side (`[ai] Provider request failed ...`) with HTTP status, provider error code/type, and redacted message (never API keys).
 - **Success (`201`)**:
   ```json
   {
@@ -570,7 +571,7 @@ Applied to `url` on create and on update when `url` is provided (no HTTP request
   - `400 VALIDATION_ERROR` — invalid `focus` or extra fields (e.g. `prompt`)
   - `403 AUDIT_LIMIT_EXCEEDED` — monthly audit quota reached
   - `404 WEBSITE_NOT_FOUND` — invalid ID, missing, or non-owned website
-  - `429 RATE_LIMIT_EXCEEDED` / `429 AI_RATE_LIMITED`
+  - `429 RATE_LIMIT_EXCEEDED` / `429 AI_RATE_LIMITED` / `429 AI_QUOTA_EXCEEDED` (provider billing/credit quota exhausted)
   - `502 AI_PROVIDER_ERROR` / `AI_PROVIDER_AUTH_ERROR` / `AI_INVALID_RESPONSE`
   - `503 AI_NOT_CONFIGURED`
   - `504 AI_TIMEOUT`

@@ -27,6 +27,7 @@ const {
   generateWebsiteSuggestions,
   listWebsiteSuggestions,
   buildVerifiedWebsiteMetadata,
+  redactSensitiveText,
 } = await import('../src/services/aiSuggestionService.js');
 const {
   aiSuggestionsLimiter,
@@ -319,6 +320,26 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
         code: 'AI_PROVIDER_ERROR',
       },
       {
+        error: { response: { status: 400, data: { error: { code: 'invalid_api_key', message: 'invalid_api_key' } } } },
+        status: 502,
+        code: 'AI_PROVIDER_AUTH_ERROR',
+      },
+      {
+        error: {
+          response: {
+            status: 429,
+            data: { error: { code: 'insufficient_quota', message: 'You exceeded your current quota, please check your plan and billing details.' } },
+          },
+        },
+        status: 429,
+        code: 'AI_QUOTA_EXCEEDED',
+      },
+      {
+        error: { response: { status: 400, data: { error: { message: "Unsupported parameter: 'temperature' is not supported with this model." } } } },
+        status: 502,
+        code: 'AI_PROVIDER_ERROR',
+      },
+      {
         response: { data: { choices: [{ message: { content: 'not json{' } }] } },
         status: 502,
         code: 'AI_INVALID_RESPONSE',
@@ -406,6 +427,78 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
     );
     assert.ok(capturedSystemPrompt.includes('auditReport'));
     assert.ok(!capturedSystemPrompt.includes('NOT crawled'));
+  });
+
+  it('Strips quotes/whitespace on runtime API keys and redacts secrets from provider error messages', async () => {
+    const { user, cookieHeader, website } = await registerLoginAndWebsite();
+    await request(app)
+      .post('/api/subscriptions/upgrade')
+      .set('Cookie', cookieHeader)
+      .send({ plan: 'pro' })
+      .expect(200);
+
+    let capturedAuth = '';
+    const mockHttp = createMockHttpClient(async (_url, _body, config) => {
+      capturedAuth = config.headers.Authorization;
+      return {
+        data: {
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: JSON.stringify(MOCK_OPENAI_PAYLOAD) } }],
+        },
+      };
+    });
+
+    await generateWebsiteSuggestions(
+      user.id,
+      website.id,
+      { focus: 'all' },
+      { apiKey: '  "sk-test-mock-only"\r\n', httpClient: mockHttp }
+    );
+    assert.equal(capturedAuth, 'Bearer sk-test-mock-only');
+
+    // Keys containing only quotes/spaces are treated as unconfigured.
+    await assert.rejects(
+      generateWebsiteSuggestions(
+        user.id,
+        website.id,
+        { focus: 'all' },
+        { apiKey: '  ""  ', httpClient: mockHttp }
+      ),
+      (err) => err.statusCode === 503 && err.code === 'AI_NOT_CONFIGURED'
+    );
+
+    // Secret echo redaction (literal key, Bearer token, Gemini/OpenAI/Groq prefixes).
+    const secret = 'sk-proj-supersecretvalue1234567890';
+    const redacted = redactSensitiveText(
+      `Incorrect API key provided: ${secret}. Authorization: Bearer ${secret}; also AIza1234567890abcdefghijkl and gsk_abcdefghijklmnop`,
+      secret
+    );
+    assert.ok(!redacted.includes('supersecretvalue'));
+    assert.ok(!redacted.includes('AIza1234567890'));
+    assert.ok(!redacted.includes('gsk_abcdefghijklmnop'));
+
+    const keyEchoHttp = createMockHttpClient(async () => {
+      throw {
+        response: {
+          status: 401,
+          data: { error: { message: `Incorrect API key provided: ${secret}`, code: 'invalid_api_key' } },
+        },
+      };
+    });
+    await assert.rejects(
+      generateWebsiteSuggestions(
+        user.id,
+        website.id,
+        { focus: 'all' },
+        { apiKey: secret, model: 'gpt-4o-mini', httpClient: keyEchoHttp }
+      ),
+      (err) => {
+        assert.equal(err.statusCode, 502);
+        assert.equal(err.code, 'AI_PROVIDER_AUTH_ERROR');
+        assert.ok(!err.message.includes(secret));
+        return true;
+      }
+    );
   });
 
   it('Enforces authentication, strict input validation, website ownership, and per-user rate limiting', async () => {

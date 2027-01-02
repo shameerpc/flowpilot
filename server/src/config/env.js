@@ -93,9 +93,29 @@ const enableCronJobs =
   nodeEnv !== 'test' &&
   process.env.ENABLE_CRON_JOBS?.trim().toLowerCase() === 'true';
 
-const openaiApiKey = process.env.OPENAI_API_KEY?.trim() || null;
-const openaiModel = process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
-const openaiBaseUrl = (process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+// Strips surrounding whitespace/newlines/BOM and one pair of matching outer quotes.
+// Render takes dashboard values literally (e.g. AI_PROVIDER="gemini" would otherwise fail lookup).
+const cleanEnvString = (value) => {
+  if (typeof value !== 'string') return '';
+  let cleaned = value.replace(/^\uFEFF/, '').trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+};
+
+// API keys never contain whitespace; also strip line-wrap spaces/newlines inside pasted keys.
+const cleanEnvSecret = (value) => cleanEnvString(value).replace(/\s+/g, '');
+
+const openaiApiKey = cleanEnvSecret(process.env.OPENAI_API_KEY) || null;
+const openaiModel = cleanEnvString(process.env.OPENAI_MODEL) || 'gpt-4o-mini';
+const openaiBaseUrl = (
+  cleanEnvString(process.env.OPENAI_BASE_URL) || 'https://api.openai.com/v1'
+).replace(/\/+$/, '');
 const rawOpenaiTimeout = Number(process.env.OPENAI_TIMEOUT_MS || 25_000);
 const openaiTimeoutMs =
   Number.isInteger(rawOpenaiTimeout) && rawOpenaiTimeout >= 1_000 && rawOpenaiTimeout <= 60_000
@@ -116,19 +136,24 @@ const AI_PROVIDER_DEFAULT_MODELS = Object.freeze({
   gemini: 'gemini-3.5-flash-lite',
 });
 
-const rawAiProvider = process.env.AI_PROVIDER?.trim().toLowerCase() || '';
-const rawAiBaseUrl = process.env.AI_BASE_URL?.trim() || '';
-const aiApiKey = process.env.AI_API_KEY?.trim() || openaiApiKey || null;
+const rawAiProvider = cleanEnvString(process.env.AI_PROVIDER).toLowerCase();
+const rawAiBaseUrl = cleanEnvString(process.env.AI_BASE_URL);
+const directAiApiKey = cleanEnvSecret(process.env.AI_API_KEY);
 
 let aiProvider;
 if (Object.prototype.hasOwnProperty.call(AI_PROVIDER_BASE_URLS, rawAiProvider)) {
   aiProvider = rawAiProvider;
-} else if (!rawAiProvider && aiApiKey && /^AIza[0-9A-Za-z_-]{20,}$/.test(aiApiKey) && !rawAiBaseUrl) {
+} else if (
+  !rawAiProvider &&
+  directAiApiKey &&
+  /^AIza[0-9A-Za-z_-]{20,}$/.test(directAiApiKey) &&
+  !rawAiBaseUrl
+) {
   aiProvider = 'gemini';
   if (nodeEnv !== 'test') {
     console.warn(
-      '[env] AI_PROVIDER is unset, but the configured API key matches Google Gemini (AIza...). ' +
-        'Auto-selecting provider "gemini". Please set AI_PROVIDER=gemini explicitly in your environment.'
+      '[env] AI_PROVIDER is unset, but AI_API_KEY matches Google Gemini (AIza...). ' +
+        'Auto-selecting provider "gemini". Set AI_PROVIDER=gemini explicitly in Render to avoid ambiguity.'
     );
   }
 } else {
@@ -136,15 +161,34 @@ if (Object.prototype.hasOwnProperty.call(AI_PROVIDER_BASE_URLS, rawAiProvider)) 
   if (rawAiProvider && nodeEnv !== 'test') {
     console.warn(
       `[env] Unsupported AI_PROVIDER "${rawAiProvider}". Falling back to "openai". ` +
-        `Supported values: ${Object.keys(AI_PROVIDER_BASE_URLS).join(', ')}.`
+        `Supported values (case-insensitive, without surrounding quotes): ${Object.keys(AI_PROVIDER_BASE_URLS).join(', ')}.`
     );
   }
 }
 
-const aiModel = process.env.AI_MODEL?.trim() || AI_PROVIDER_DEFAULT_MODELS[aiProvider] || openaiModel;
+// Only fall back to OPENAI_API_KEY when the effective provider is OpenAI — never send
+// an OpenAI key to Gemini, Groq, or OpenRouter when AI_API_KEY is missing.
+let aiApiKey = null;
+let aiApiKeySource = 'none';
+if (directAiApiKey) {
+  aiApiKey = directAiApiKey;
+  aiApiKeySource = 'AI_API_KEY';
+} else if (aiProvider === 'openai' && openaiApiKey) {
+  aiApiKey = openaiApiKey;
+  aiApiKeySource = 'OPENAI_API_KEY';
+} else if (openaiApiKey && aiProvider !== 'openai' && nodeEnv !== 'test') {
+  console.warn(
+    `[env] AI_API_KEY is empty for AI_PROVIDER="${aiProvider}". OPENAI_API_KEY will NOT be sent to ${aiProvider}. ` +
+      'Set AI_API_KEY to the matching provider API key in Render.'
+  );
+}
+
+const aiModel = cleanEnvString(process.env.AI_MODEL) || AI_PROVIDER_DEFAULT_MODELS[aiProvider] || openaiModel;
 const aiBaseUrl = (
   rawAiBaseUrl ||
-  (rawAiProvider || aiProvider !== 'openai' ? AI_PROVIDER_BASE_URLS[aiProvider] : openaiBaseUrl)
+  AI_PROVIDER_BASE_URLS[aiProvider] ||
+  openaiBaseUrl ||
+  'https://api.openai.com/v1'
 ).replace(/\/+$/, '');
 
 if (
@@ -156,6 +200,17 @@ if (
   console.warn(
     `[env] AI_BASE_URL "${aiBaseUrl}" for provider "gemini" should use the OpenAI-compatible endpoint ` +
       '"https://generativelanguage.googleapis.com/v1beta/openai" (or leave AI_BASE_URL unset).'
+  );
+}
+
+if (
+  nodeEnv !== 'test' &&
+  aiProvider === 'openai' &&
+  /generativelanguage\.googleapis\.com|openrouter\.ai|api\.groq\.com/i.test(aiBaseUrl)
+) {
+  console.warn(
+    `[env] AI_PROVIDER resolves to "openai" but AI_BASE_URL points to another provider's host (${aiBaseUrl}). ` +
+      'Set AI_PROVIDER to the matching provider (gemini | groq | openrouter) or fix AI_BASE_URL.'
   );
 }
 
@@ -280,6 +335,7 @@ export const env = Object.freeze({
 
   aiProvider,
   aiApiKey,
+  aiApiKeySource,
   aiModel,
   aiBaseUrl,
   pagespeedApiKey,

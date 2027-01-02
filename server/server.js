@@ -9,8 +9,17 @@ const startServer = async () => {
 
   const server = app.listen(env.port, () => {
     console.log(`FlowPilot API listening on port ${env.port} (${env.nodeEnv})`);
+    const safeAiBaseUrl = (() => {
+      try {
+        const parsed = new URL(env.aiBaseUrl);
+        return `${parsed.origin}${parsed.pathname}`;
+      } catch {
+        return String(env.aiBaseUrl).split(/[?#]/)[0];
+      }
+    })();
+    // Non-secret config summary only (never log the API key itself).
     console.log(
-      `[config] AI: provider=${env.aiProvider}, model=${env.aiModel}, keyConfigured=${Boolean(env.aiApiKey)}, cronEnabled=${env.enableCronJobs}`
+      `[config] AI: provider=${env.aiProvider}, model=${env.aiModel}, baseUrl=${safeAiBaseUrl}, keySource=${env.aiApiKeySource}, keyConfigured=${Boolean(env.aiApiKey)}, cronEnabled=${env.enableCronJobs}`
     );
   });
 

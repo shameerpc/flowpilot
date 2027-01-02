@@ -146,12 +146,12 @@ Never use real card numbers or live Razorpay keys in Test Mode.
 | `CLIENT_URL` | **Yes in prod** | `http://localhost:5173` | Single origin or comma-separated exact CORS origins (no `*`, no paths). Production requires `https://`. First entry builds reset links. |
 | `ENABLE_CRON_JOBS` | No | `false` | Set `true` to run UTC background jobs (forced off in `test`). |
 | `VERIFY_URL_REACHABILITY` | No | `true` (dev/prod) | Live HEAD/GET reachability probe before saving websites (opt-in in `test`). |
-| `AI_PROVIDER` | No | `openai` | `openrouter` \| `gemini` \| `groq` \| `openai` (OpenAI-compatible endpoint). |
-| `AI_API_KEY` | No | *(falls back to `OPENAI_API_KEY`)* | Server-side AI API key. Leave blank to disable AI cleanly. |
-| `AI_MODEL` | No | provider default | Model ID override. |
-| `AI_BASE_URL` | No | provider default | Custom OpenAI-compatible base URL. |
-| `OPENAI_API_KEY` | No | — | Legacy fallback if `AI_API_KEY` is unset. |
-| `OPENAI_MODEL` | No | `gpt-4o-mini` | Legacy OpenAI model fallback. |
+| `AI_PROVIDER` | No | `openai` | `openrouter` \| `gemini` \| `groq` \| `openai` (case-insensitive; surrounding quotes/whitespace stripped). |
+| `AI_API_KEY` | No | `OPENAI_API_KEY` (only when provider is `openai`) | Server-side API key matching `AI_PROVIDER`. `OPENAI_API_KEY` is never sent to non-OpenAI providers. |
+| `AI_MODEL` | No | provider default | Model ID override (`openai` falls back to `OPENAI_MODEL`/`gpt-4o-mini`). |
+| `AI_BASE_URL` | No | provider default | Custom OpenAI-compatible base URL (`AI_BASE_URL` overrides `OPENAI_BASE_URL`/provider URL). |
+| `OPENAI_API_KEY` | No | — | Legacy OpenAI key fallback, used only if provider resolves to `openai` and `AI_API_KEY` is unset. |
+| `OPENAI_MODEL` | No | `gpt-4o-mini` | Default model when `AI_PROVIDER=openai` and `AI_MODEL` is unset. |
 | `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | Legacy OpenAI base URL fallback. |
 | `OPENAI_TIMEOUT_MS` | No | `25000` | Request timeout (`1000–60000` ms). |
 | `PAGESPEED_API_KEY` | No | — | Optional Google PageSpeed Insights API key (gracefully skipped when unset). |
