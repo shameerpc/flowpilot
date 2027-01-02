@@ -309,6 +309,16 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
         code: 'AI_PROVIDER_AUTH_ERROR',
       },
       {
+        error: { response: { status: 400, data: { error: { message: 'API key not valid. Please pass a valid API key.' } } } },
+        status: 502,
+        code: 'AI_PROVIDER_AUTH_ERROR',
+      },
+      {
+        error: { response: { status: 404, data: { error: { message: 'models/gemini-2.0-flash is not found' } } } },
+        status: 502,
+        code: 'AI_PROVIDER_ERROR',
+      },
+      {
         response: { data: { choices: [{ message: { content: 'not json{' } }] } },
         status: 502,
         code: 'AI_INVALID_RESPONSE',
@@ -340,6 +350,62 @@ describe('AI Suggestions API and OpenAI service', { concurrency: false }, () => 
     const sub = await Subscription.findOne({ user: user.id }).lean();
     assert.equal(sub.auditsUsedThisMonth, 0);
     assert.equal(await AiSuggestion.countDocuments({}), 0);
+  });
+
+  it('Parses JSON wrapped in markdown code fences and uses audit-report system prompt for crawled audits', async () => {
+    const { user, cookieHeader, website } = await registerLoginAndWebsite();
+    await request(app)
+      .post('/api/subscriptions/upgrade')
+      .set('Cookie', cookieHeader)
+      .send({ plan: 'pro' })
+      .expect(200);
+
+    const fencedHttp = createMockHttpClient(async (_url, body) => {
+      assert.equal(body.max_tokens, 2500);
+      return {
+        data: {
+          model: 'gemini-3.5-flash-lite',
+          choices: [
+            {
+              message: {
+                content: '```json\n' + JSON.stringify(MOCK_OPENAI_PAYLOAD) + '\n```',
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 200, total_tokens: 300 },
+        },
+      };
+    });
+
+    const fencedResult = await generateWebsiteSuggestions(
+      user.id,
+      website.id,
+      { focus: 'seo' },
+      { apiKey: 'AIzaTestMockKeyValue1234567890', provider: 'gemini', model: 'gemini-3.5-flash-lite', httpClient: fencedHttp }
+    );
+    assert.equal(fencedResult.suggestion.model, 'gemini-3.5-flash-lite');
+    assert.equal(fencedResult.suggestion.suggestions.length, 5);
+
+    const { generateSuggestionsFromAuditReport } = await import('../src/services/aiSuggestionService.js');
+    let capturedSystemPrompt = '';
+    const auditHttp = createMockHttpClient(async (_url, body) => {
+      capturedSystemPrompt = body.messages[0].content;
+      return {
+        data: {
+          model: 'gemini-3.5-flash-lite',
+          choices: [{ message: { content: JSON.stringify(MOCK_OPENAI_PAYLOAD) } }],
+        },
+      };
+    });
+
+    await generateSuggestionsFromAuditReport(
+      user.id,
+      website,
+      { overallScore: 80, categoryScores: { seo: 80 }, pagesScanned: 2, issues: [], checks: { isHttps: true } },
+      { apiKey: 'AIzaTestMockKeyValue1234567890', provider: 'gemini', model: 'gemini-3.5-flash-lite', httpClient: auditHttp }
+    );
+    assert.ok(capturedSystemPrompt.includes('auditReport'));
+    assert.ok(!capturedSystemPrompt.includes('NOT crawled'));
   });
 
   it('Enforces authentication, strict input validation, website ownership, and per-user rate limiting', async () => {

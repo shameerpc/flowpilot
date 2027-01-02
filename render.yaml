@@ -15,7 +15,7 @@ services:
       - key: REFRESH_TOKEN_EXPIRES_IN
         value: 7d
       - key: ENABLE_CRON_JOBS
-        value: "false"
+        value: "true"
       - key: OPENAI_MODEL
         value: gpt-4o-mini
       - key: OPENAI_TIMEOUT_MS

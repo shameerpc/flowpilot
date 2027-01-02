@@ -837,6 +837,11 @@ export const executeAuditRun = async (auditRunId, options = {}) => {
       } catch (err) {
         aiStatus = 'failed';
         aiError = String(err?.message || 'AI suggestion generation failed').slice(0, 300);
+        if (env.nodeEnv !== 'test') {
+          console.error(
+            `[audit] AI suggestions failed for run ${claimed._id} (${website.url}): ${aiError}`
+          );
+        }
       }
     }
 

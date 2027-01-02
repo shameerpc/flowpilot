@@ -122,12 +122,64 @@ export const cleanupStaleJobLocksJob = async ({
   };
 };
 
+const STALE_RUNNING_AUDIT_MS = 10 * 60_000;
+
+// Recovers AuditRun records left in 'running' if the server restarted mid-crawl.
+export const recoverStaleAuditRuns = async ({
+  now = new Date(),
+  staleAfterMs = STALE_RUNNING_AUDIT_MS,
+} = {}) => {
+  const cutoff = new Date(now.getTime() - staleAfterMs);
+  const staleRuns = await AuditRun.find({
+    status: 'running',
+    startedAt: { $ne: null, $lte: cutoff },
+  })
+    .select('_id attempt maxAttempts')
+    .lean();
+
+  let requeuedCount = 0;
+  let failedCount = 0;
+
+  for (const run of staleRuns) {
+    if ((run.attempt || 0) < (run.maxAttempts || 3)) {
+      await AuditRun.updateOne(
+        { _id: run._id, status: 'running' },
+        {
+          $set: {
+            status: 'queued',
+            nextRetryAt: now,
+            errorReason: 'Recovered after previous audit execution was interrupted',
+          },
+        }
+      );
+      requeuedCount += 1;
+    } else {
+      await AuditRun.updateOne(
+        { _id: run._id, status: 'running' },
+        {
+          $set: {
+            status: 'failed',
+            nextRetryAt: null,
+            errorReason: 'Audit execution timed out after server interruption',
+            completedAt: now,
+          },
+        }
+      );
+      failedCount += 1;
+    }
+  }
+
+  return { recoveredCount: staleRuns.length, requeuedCount, failedCount };
+};
+
 // Finds due active websites, enqueues idempotent AuditRun records with plan priority,
 // advances nextAuditAt, and processes queued/retry-due runs (Business priority first).
 export const dispatchScheduledAuditsJob = async ({
   now = new Date(),
   executeOptions = {},
 } = {}) => {
+  const staleRecovery = await recoverStaleAuditRuns({ now });
+
   const dueWebsites = await Website.find({
     status: 'active',
     isPausedByPlan: { $ne: true },
@@ -179,6 +231,7 @@ export const dispatchScheduledAuditsJob = async ({
     completedCount,
     retryingCount,
     failedCount,
+    recoveredStaleRuns: staleRecovery.recoveredCount,
   };
 };
 

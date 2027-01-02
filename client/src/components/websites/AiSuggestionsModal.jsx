@@ -201,7 +201,7 @@ export default function AiSuggestionsModal({ isOpen, website, onClose }) {
 
         {!configured ? (
           <Alert tone="warning" title="AI suggestions unavailable">
-            OpenAI is not configured on the server yet (missing <code>OPENAI_API_KEY</code>). Existing history remains readable below.
+            No AI API key is configured on the server yet (set <code>AI_PROVIDER</code> and <code>AI_API_KEY</code>). Existing history remains readable below.
           </Alert>
         ) : null}
 

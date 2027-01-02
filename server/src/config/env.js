@@ -113,19 +113,52 @@ const AI_PROVIDER_DEFAULT_MODELS = Object.freeze({
   openai: openaiModel,
   openrouter: 'meta-llama/llama-3.1-8b-instruct:free',
   groq: 'llama-3.3-70b-versatile',
-  gemini: 'gemini-2.0-flash',
+  gemini: 'gemini-3.5-flash-lite',
 });
 
 const rawAiProvider = process.env.AI_PROVIDER?.trim().toLowerCase() || '';
-const aiProvider = Object.prototype.hasOwnProperty.call(AI_PROVIDER_BASE_URLS, rawAiProvider)
-  ? rawAiProvider
-  : 'openai';
+const rawAiBaseUrl = process.env.AI_BASE_URL?.trim() || '';
 const aiApiKey = process.env.AI_API_KEY?.trim() || openaiApiKey || null;
+
+let aiProvider;
+if (Object.prototype.hasOwnProperty.call(AI_PROVIDER_BASE_URLS, rawAiProvider)) {
+  aiProvider = rawAiProvider;
+} else if (!rawAiProvider && aiApiKey && /^AIza[0-9A-Za-z_-]{20,}$/.test(aiApiKey) && !rawAiBaseUrl) {
+  aiProvider = 'gemini';
+  if (nodeEnv !== 'test') {
+    console.warn(
+      '[env] AI_PROVIDER is unset, but the configured API key matches Google Gemini (AIza...). ' +
+        'Auto-selecting provider "gemini". Please set AI_PROVIDER=gemini explicitly in your environment.'
+    );
+  }
+} else {
+  aiProvider = 'openai';
+  if (rawAiProvider && nodeEnv !== 'test') {
+    console.warn(
+      `[env] Unsupported AI_PROVIDER "${rawAiProvider}". Falling back to "openai". ` +
+        `Supported values: ${Object.keys(AI_PROVIDER_BASE_URLS).join(', ')}.`
+    );
+  }
+}
+
 const aiModel = process.env.AI_MODEL?.trim() || AI_PROVIDER_DEFAULT_MODELS[aiProvider] || openaiModel;
 const aiBaseUrl = (
-  (process.env.AI_BASE_URL?.trim() ||
-    (rawAiProvider ? AI_PROVIDER_BASE_URLS[aiProvider] : openaiBaseUrl))
+  rawAiBaseUrl ||
+  (rawAiProvider || aiProvider !== 'openai' ? AI_PROVIDER_BASE_URLS[aiProvider] : openaiBaseUrl)
 ).replace(/\/+$/, '');
+
+if (
+  nodeEnv !== 'test' &&
+  aiProvider === 'gemini' &&
+  rawAiBaseUrl &&
+  !/\/openai(\/chat\/completions)?\/?$/i.test(rawAiBaseUrl)
+) {
+  console.warn(
+    `[env] AI_BASE_URL "${aiBaseUrl}" for provider "gemini" should use the OpenAI-compatible endpoint ` +
+      '"https://generativelanguage.googleapis.com/v1beta/openai" (or leave AI_BASE_URL unset).'
+  );
+}
+
 const pagespeedApiKey = process.env.PAGESPEED_API_KEY?.trim() || null;
 
 // Live HTTP reachability check runs by default in development/production.
